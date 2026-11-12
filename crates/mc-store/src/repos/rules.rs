@@ -722,6 +722,39 @@ mod tests {
     }
 
     #[test]
+    fn the_read_path_accepts_a_bare_node_and_the_versioned_envelope() {
+        let db = store();
+        let category_id = category(&db);
+        let bare = serde_json::to_string(&subject_tree()).expect("bare node JSON");
+        assert!(
+            !bare.contains("version"),
+            "the wire form carries no envelope: {bare}"
+        );
+        db.transaction(|tx| {
+            // A row in the frozen v1.1 form: the bare node, no envelope.
+            tx.execute(
+                "INSERT INTO rules
+                        (id, name, category_id, tree_json, enabled, order_index, created_at, updated_at)
+                 VALUES ('old', '旧规则', ?1, ?2, 1, 0,
+                         '2026-11-12T00:00:00.000Z', '2026-11-12T00:00:00.000Z')",
+                params![&category_id, &bare],
+            )?;
+            Ok(())
+        })
+        .expect("legacy row");
+
+        let rule = db
+            .read(|conn| get(conn, "old"))
+            .expect("get")
+            .expect("exists");
+        assert_eq!(
+            rule.tree,
+            subject_tree(),
+            "a bare v1.1 node reads back through the envelope type"
+        );
+    }
+
+    #[test]
     fn a_tree_round_trips_and_an_empty_patch_writes_nothing() {
         let db = store();
         let category_id = category(&db);

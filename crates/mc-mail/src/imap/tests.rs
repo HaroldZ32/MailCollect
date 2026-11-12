@@ -646,6 +646,98 @@ async fn folder_operations_create_rename_and_delete() {
 }
 
 #[tokio::test]
+async fn watch_over_starttls_negotiates_before_login() {
+    let mut plan = FakePlan::with_folders(vec![inbox_with(&["one"])]);
+    plan.tls = Some(tls_server_config());
+    plan.starttls = true;
+    plan.exists_on_idle = true;
+    let server = FakeImap::start(plan);
+    let ca = write_ca("watch-starttls", FIXTURE_CA_PEM);
+    let account = account(
+        &server,
+        &[
+            ("tls", "true"),
+            ("starttls", "true"),
+            ("port", &server.port().to_string()),
+            ("caFile", ca.to_str().expect("utf8 path")),
+        ],
+    );
+    let source = ImapSource::new(account).expect("source");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let callback: WatchCallback = Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut handle = source
+        .watch(callback)
+        .await
+        .expect("watch")
+        .expect("server supports IDLE");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(hits.load(Ordering::SeqCst) >= 1, "IDLE 没有触发回调");
+    handle.stop();
+
+    let commands = server.commands();
+    let starttls: Vec<usize> = commands
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.contains("STARTTLS"))
+        .map(|(index, _)| index)
+        .collect();
+    let logins: Vec<usize> = commands
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.contains("LOGIN"))
+        .map(|(index, _)| index)
+        .collect();
+    assert!(
+        starttls.len() >= 2 && logins.len() >= starttls.len(),
+        "预检连接与 IDLE 连接都必须先 STARTTLS：{commands:?}"
+    );
+    for (index, starttls_at) in starttls.iter().enumerate() {
+        assert!(
+            *starttls_at < logins[index],
+            "第 {} 条连接的 LOGIN 早于 STARTTLS：{commands:?}",
+            index + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn soft_delete_without_a_trash_folder_is_refused_not_expunged() {
+    let server = FakeImap::start(FakePlan::with_folders(vec![inbox_with(&["keep me"])]));
+    let error = source(&server)
+        .delete(
+            MessageRef::in_folder("1", "INBOX"),
+            DeleteOptions::default(),
+        )
+        .await
+        .expect_err("a server without Trash must not expunge");
+    assert_eq!(error.code(), MailErrorCode::NotConfigured);
+    assert!(
+        error.message().contains("回收站") || error.message().contains("Trash"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(server.len("INBOX"), 1, "邮件不能被静默永久删除");
+    let flags = server.flags("INBOX", 1).expect("message");
+    assert!(!flags.iter().any(|flag| flag == "\\Deleted"), "{flags:?}");
+
+    // The explicit permanent path still works on the same server.
+    source(&server)
+        .delete(
+            MessageRef::in_folder("1", "INBOX"),
+            DeleteOptions { permanent: true },
+        )
+        .await
+        .expect("permanent delete");
+    assert_eq!(server.len("INBOX"), 0);
+}
+
+#[tokio::test]
 async fn close_is_idempotent() {
     let server = FakeImap::start(FakePlan::with_folders(vec![folder("INBOX", None, 7)]));
     let source = source(&server);

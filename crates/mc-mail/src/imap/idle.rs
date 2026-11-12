@@ -16,9 +16,21 @@
 //! flag that the loop observes within one poll interval; the socket read
 //! timeout is one second, so a stop never hangs on a silent server.
 //!
-//! Reconnect uses the account's exponential backoff. An authentication failure
-//! ends the loop instead of retrying: no number of attempts changes a rejected
-//! password, and retrying would hammer the server.
+//! `STARTTLS` is negotiated on this socket before `LOGIN`, exactly like the
+//! request/response sessions in [`super::client`]; a push connection must not
+//! be the one place the password crosses the wire in the clear.
+//!
+//! Reconnect uses the account's exponential backoff, and a session that reaches
+//! IDLE resets the attempt count so a mostly-healthy account does not ratchet to
+//! the 30-second ceiling over days. An authentication failure ends the loop
+//! instead of retrying: no number of attempts changes a rejected password, and
+//! retrying would hammer the server.
+//!
+//! **Declared bound (credential lifetime):** the `LOGIN` line is assembled with
+//! `format!`, so one plaintext copy of the password exists in the command
+//! `String` until it is dropped; Rust has no guaranteed wipe here and this crate
+//! does not add `zeroize` for it. The wire is protected by TLS, and no credential
+//! reaches a log, error or `Debug` output.
 
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -28,7 +40,7 @@ use std::time::{Duration, Instant};
 use rustls::ClientConfig;
 
 use super::client::redact_password;
-use super::config::ImapConfig;
+use super::config::{ImapConfig, ImapSecurity};
 use super::transport::{self, ImapIo};
 use crate::account::Secret;
 use crate::errors::MailError;
@@ -97,7 +109,7 @@ fn idle_loop(
 ) {
     let mut attempt = 0_u32;
     while !stop.load(Ordering::SeqCst) {
-        match idle_once(config, password, tls, on_new, stop) {
+        match idle_once(config, password, tls, on_new, stop, &mut attempt) {
             Ok(()) => return,
             Err(error) if error.retryable() && !stop.load(Ordering::SeqCst) => {
                 attempt = attempt.saturating_add(1);
@@ -127,6 +139,7 @@ fn idle_once(
     tls: Option<&Arc<ClientConfig>>,
     on_new: &WatchCallback,
     stop: &AtomicBool,
+    attempt: &mut u32,
 ) -> Result<(), MailError> {
     let io = transport::connect(config, tls)?;
     io.set_read_timeout(POLL_INTERVAL)
@@ -151,6 +164,22 @@ fn idle_once(
         }
     }
 
+    if config.security == ImapSecurity::StartTls {
+        // The push connection must upgrade exactly like every other operation:
+        // `LOGIN` on a clear-text socket would expose the password for the
+        // whole life of the subscription.
+        tag += 1;
+        starttls(&mut reader, tag, config)?;
+        let io = reader.into_io();
+        let tls = tls.ok_or_else(|| {
+            MailError::not_configured("IMAP IDLE STARTTLS", "没有可用的 TLS 客户端配置")
+        })?;
+        let io = transport::upgrade_starttls(io, &config.host, tls)?;
+        io.set_read_timeout(POLL_INTERVAL)
+            .map_err(|error| transport::io_error("IMAP IDLE", &config.endpoint(), &error))?;
+        reader = LineReader::new(io);
+    }
+
     tag += 1;
     login(&mut reader, tag, config, password)?;
     tag += 1;
@@ -167,6 +196,9 @@ fn idle_once(
             .write_all(format!("{idle_tag} IDLE\r\n").as_bytes())
             .map_err(|error| net(config, error))?;
         wait_continuation(&mut reader, &idle_tag, config)?;
+        // A server that accepted IDLE is healthy: the next failure starts the
+        // backoff from the configured base instead of the old ratchet.
+        *attempt = 0;
 
         let started = Instant::now();
         let mut notified = false;
@@ -204,6 +236,35 @@ fn idle_once(
                 Err(error) => {
                     return Err(transport::io_error("IMAP IDLE", &config.endpoint(), &error));
                 }
+            }
+        }
+    }
+}
+
+/// Negotiate `STARTTLS` on the raw connection, then hand the socket back for
+/// the TLS upgrade.
+fn starttls(reader: &mut LineReader, tag: u32, config: &ImapConfig) -> Result<(), MailError> {
+    reader
+        .write_all(format!("a{tag} STARTTLS\r\n").as_bytes())
+        .map_err(|error| net(config, error))?;
+    let tag_prefix = format!("a{tag} ");
+    loop {
+        match reader.read_line().map_err(|error| net(config, error))? {
+            Some(line) if is_tagged(&line, &tag_prefix) => {
+                if is_ok(&line) {
+                    return Ok(());
+                }
+                return Err(MailError::unsupported(
+                    "IMAP IDLE STARTTLS",
+                    format!("服务器拒绝 STARTTLS（{}）", config.endpoint()),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                return Err(MailError::network(format!(
+                    "【IMAP IDLE】等待 STARTTLS 确认时连接中断（{}）",
+                    config.endpoint()
+                )));
             }
         }
     }
@@ -401,6 +462,13 @@ impl LineReader {
         }
     }
 
+    /// Hand the socket back for a TLS upgrade. The buffer must be empty: the
+    /// peer sends nothing between the `STARTTLS` completion and the handshake.
+    fn into_io(self) -> ImapIo {
+        debug_assert!(self.buffer.is_empty(), "STARTTLS reply left buffered bytes");
+        self.io
+    }
+
     fn read_line(&mut self) -> io::Result<Option<String>> {
         loop {
             if let Some(line) = self.take_line() {
@@ -448,7 +516,6 @@ impl LineReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::imap::config::ImapSecurity;
 
     #[test]
     fn quoting_escapes_and_refuses_control_characters() {

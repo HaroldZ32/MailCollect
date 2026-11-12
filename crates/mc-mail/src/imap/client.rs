@@ -11,6 +11,13 @@
 //! second identical attempt cannot change it. Every message leaving this module
 //! is re-redacted against the login name and password as a last line of defence
 //! — a server that echoes `LOGIN` arguments inside a `NO` line cannot leak them.
+//!
+//! **Declared bound (credential lifetime):** the password is borrowed, not
+//! copied here, but `async-imap` formats the `LOGIN` command into its request
+//! buffer, and Rust offers no guaranteed memory wipe for a dropped `String`.
+//! That copy therefore dies with the request buffer, not with a `zeroize` call;
+//! the transport is the protection (TLS by default), and no credential reaches
+//! a log, error or `Debug` output.
 
 use std::sync::Arc;
 
@@ -104,8 +111,7 @@ fn open_session(
     }
 
     let user = config.user.clone();
-    let login_password = password.expose().to_owned();
-    match futures::executor::block_on(client.login(&user, &login_password)) {
+    match futures::executor::block_on(client.login(&user, password.expose())) {
         Ok(session) => Ok(session),
         Err((error, _client)) => Err(map_error(config, operation, &error, true)),
     }

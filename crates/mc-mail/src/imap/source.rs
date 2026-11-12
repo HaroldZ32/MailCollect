@@ -13,8 +13,10 @@
 //!   fetch limit, so `has_more` is honest and the cursor never jumps over mail.
 //! * **Folder operations.** list (special-use folded into [`FolderRole`],
 //!   unread counts from `STATUS`), read, flags, move (`MOVE`, or
-//!   `COPY`+`STORE \\Deleted`+`UID EXPUNGE`), delete (Trash by default, permanent
-//!   on request), server `SEARCH`, and `APPEND` into Sent.
+//!   `COPY`+`STORE \\Deleted`+`UID EXPUNGE`), delete (Trash when the server has a
+//!   `\\Trash` mailbox; a soft delete with no resolvable Trash is REFUSED with a
+//!   typed error instead of silently expunging mail), server `SEARCH`, and
+//!   `APPEND` into Sent.
 //! * **IDLE** is a real subscription (see [`super::idle`]): one dedicated
 //!   connection, re-armed after every notification and refreshed before the
 //!   29-minute deadline.
@@ -477,8 +479,12 @@ impl MailSource for ImapSource {
         })
     }
 
-    /// Delete a message; the default moves to Trash, `permanent` deletes for
-    /// good (the trait's documented default).
+    /// Delete a message; the default moves to Trash and `permanent` deletes for
+    /// good.
+    ///
+    /// A soft delete is REFUSED with `not_configured` when no `\\Trash` mailbox
+    /// can be resolved: the recoverable operation must never silently become a
+    /// permanent one. `permanent: true` still expunges such a server.
     fn delete<'a>(&'a self, reference: MessageRef, options: DeleteOptions) -> MailFuture<'a, ()> {
         let config = self.config.clone();
         let folder = match scoped_folder(&reference, "删除邮件") {
@@ -495,12 +501,24 @@ impl MailSource for ImapSource {
                     .select(&folder)
                     .await
                     .map_err(|error| client::map_error(&config, "IMAP 删除邮件", &error, false))?;
-                if !options.permanent
-                    && let Some(trash) = trash_folder(session, &config).await?
-                    && !same_folder(&trash, &folder)
-                {
-                    move_in_session(session, &config, uid, &trash).await?;
-                    return Ok(());
+                if !options.permanent {
+                    let trash = trash_folder(session, &config).await?;
+                    match trash {
+                        Some(trash) if !same_folder(&trash, &folder) => {
+                            move_in_session(session, &config, uid, &trash).await?;
+                            return Ok(());
+                        }
+                        _ => {
+                            // Never turn "move to Trash" into a permanent
+                            // delete: the caller asked for the recoverable
+                            // operation, so the missing folder is the honest
+                            // answer.
+                            return Err(MailError::not_configured(
+                                "IMAP 删除邮件",
+                                "服务器上没有可用的回收站（\\Trash），已拒绝永久删除；请显式请求永久删除",
+                            ));
+                        }
+                    }
                 }
                 expunge_uid(session, &config, uid).await
             })

@@ -10,6 +10,7 @@
 //! one-api and LiteLLM all implement chat completions; structured constraints are
 //! enforced by this crate on the returned text instead (see `crate::schema`).
 
+use std::fmt;
 use std::time::Duration;
 
 use reqwest::Client;
@@ -49,8 +50,14 @@ pub struct Completion {
     pub usage: Option<LlmUsage>,
 }
 
+/// Placeholder the hand-written `Debug` impls print instead of a credential.
+const REDACTED_API_KEY: &str = "<redacted>";
+
 /// OpenAI-compatible adapter (`/chat/completions`).
-#[derive(Debug, Clone)]
+///
+/// `Debug` is hand-written because the adapter owns the API key: a derived impl
+/// would print it, and C4 forbids a credential in a log line or evidence file.
+#[derive(Clone)]
 pub struct OpenAiCompatible {
     client: Client,
     url: String,
@@ -59,6 +66,19 @@ pub struct OpenAiCompatible {
     temperature: f64,
     max_tokens: u32,
     timeout: Duration,
+}
+
+impl fmt::Debug for OpenAiCompatible {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAiCompatible")
+            .field("model", &self.model)
+            .field("temperature", &self.temperature)
+            .field("max_tokens", &self.max_tokens)
+            .field("timeout", &self.timeout)
+            .field("api_key", &self.api_key.as_ref().map(|_| REDACTED_API_KEY))
+            .finish()
+    }
 }
 
 impl OpenAiCompatible {
@@ -524,6 +544,28 @@ mod tests {
         blank_model.model = "  ".to_owned();
         let error = OpenAiCompatible::new(&blank_model, None).expect_err("blank model");
         assert_eq!(error.code, LlmErrorCode::BadResponse);
+    }
+
+    #[test]
+    fn debug_output_masks_the_api_key() {
+        let adapter = OpenAiCompatible::new(
+            &config_for("http://127.0.0.1:1/v1"),
+            Some("sk-debug-canary"),
+        )
+        .expect("adapter");
+        let rendered = format!("{adapter:?}");
+        assert!(!rendered.contains("sk-debug-canary"), "{rendered}");
+        assert!(!rendered.contains("sk-debug"), "no prefix leak: {rendered}");
+        assert!(
+            !rendered.contains("c2stZGVidWctY2FuYXJ5"),
+            "no base64 form: {rendered}"
+        );
+        assert!(rendered.contains(REDACTED_API_KEY), "{rendered}");
+
+        let keyless =
+            OpenAiCompatible::new(&config_for("http://127.0.0.1:1/v1"), None).expect("adapter");
+        let rendered = format!("{keyless:?}");
+        assert!(rendered.contains("api_key: None"), "{rendered}");
     }
 
     #[tokio::test]

@@ -134,10 +134,25 @@ pub struct LlmResult<T> {
 }
 
 /// The single seam every LLM call goes through.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is hand-written: the type owns an adapter that holds the API key, so
+/// a derived impl would print the credential (C4). The rendering masks it via
+/// the adapter's own `Debug`.
+#[derive(Clone)]
 pub struct LlmPort {
     config: LlmConfig,
     adapter: OpenAiCompatible,
+}
+
+impl fmt::Debug for LlmPort {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LlmPort")
+            .field("protocol", &self.config.protocol)
+            .field("model", &self.adapter.model())
+            .field("adapter", &self.adapter)
+            .finish()
+    }
 }
 
 impl LlmPort {
@@ -534,6 +549,29 @@ mod tests {
         assert_eq!(error.code, LlmErrorCode::BadResponse);
         assert!(!error.retryable);
         assert!(error.message.contains("anthropic-messages"));
+    }
+
+    #[test]
+    fn debug_output_never_echoes_the_api_key() {
+        let port = LlmPort::new(
+            config_for("https://gateway.example.com/v1"),
+            Some("sk-debug-canary"),
+        )
+        .expect("port");
+        let rendered = format!("{port:?}");
+        assert!(!rendered.contains("sk-debug-canary"), "{rendered}");
+        assert!(!rendered.contains("sk-debug"), "no prefix leak: {rendered}");
+        assert!(
+            !rendered.contains("c2stZGVidWctY2FuYXJ5"),
+            "no base64 form: {rendered}"
+        );
+        assert!(rendered.contains("LlmPort"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+
+        let keyless =
+            LlmPort::new(config_for("https://gateway.example.com/v1"), None).expect("port");
+        let rendered = format!("{keyless:?}");
+        assert!(!rendered.contains("api_key: Some"), "{rendered}");
     }
 
     #[test]

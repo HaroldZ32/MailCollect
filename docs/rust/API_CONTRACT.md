@@ -143,6 +143,7 @@ interface ApiErrorBody {
 | `POST /api/accounts/discover` | `DiscoverAccountResponse` 本体（失败也是 200 + `ok:false`） |
 | `POST /api/accounts/:id/autodiscover` | `AutodiscoverResponse` 本体（失败也是 200 + `ok:false`） |
 | `POST /api/accounts/:id/verify` | `VerifyAccountResponse` 本体；`ok:false` 时 HTTP 400，但**不是**错误信封 |
+| `POST /api/llm/test` | `LlmTestResponse` 本体；连接/鉴权/超时失败是 200 + `ok:false, detail`，**不是** 502 |
 | `GET /api/rules/recompute/:jobId` | `RecomputeProgress` 本体 |
 | `GET /api/messages/:id/attachments/:attachmentId` | 二进制字节 + 响应头（非 JSON） |
 
@@ -163,7 +164,8 @@ M1 只有两个分页/增量端点：
 | `GET /api/messages` | `limit` + 不透明 `cursor` | 50 | 200 |
 | `GET /api/sync/changes` | `since` + `limit` | 500 | 2000 |
 
-- `limit`：非整数、`<= 0`、`NaN` 一律视为未提供（用默认值）；`> 上限` 夹到上限（不是 400）。
+- `limit`：合法的正数先**向下取整**再夹到 `[1, 上限]`（`1.5 → 1`，`0.5 → 0 → 夹到 1`，
+  `999 → 上限`）；`<= 0` 或非数字（`NaN`）才视为未提供、使用默认值。不返回 400。
 - `cursor` 是服务端生成的**不透明**字符串，客户端 MUST 原样回传，MUST NOT 解析或构造。
   - 参考实现编码为 `base64url("<sentAt>|<id>")`，但这不是协议，Rust 实现可以不同。
   - 非法/损坏的 `cursor` MUST 被忽略（按第一页处理），不得 500。
@@ -1505,6 +1507,13 @@ interface SendEventData {
   `AccountSendConfig` 视图返回（不含密码）。
 - **R14 — 前后端时区**：服务端按 profile 的 IANA 时区做规则日期解析与展示转换；
   客户端只做展示，不重新解释规则。
+- **R15 — `rule.tree` 线格式 vs 存储格式**：HTTP 线上的 `rule.tree` 是 §7.2 定义的
+  **裸 v1.1 规则节点联合**（与 `packages/shared/src/rules.ts` 一致）。`{"version":N,"root":…}`
+  版本信封是**服务端存储层**的迁移/版本化表示，MUST NOT 出现在任何 API 响应中；
+  服务端在输入侧接受该信封并按版本 N 处理（裸节点视为 version 1）。
+  理由：C3 要求 AST 版本升级不触发 DB schema 迁移，同时 HTTP 契约保持与既有客户端兼容。
+  影响/回退：线格式无变化；未来 AST 版本升级只扩展存储信封，除非节点联合本身改变——
+  那种情况必须新增一条有意差异（§10）并升契约版本。
 
 ---
 
@@ -1521,9 +1530,12 @@ interface SendEventData {
 | M2 | `/api/search` | 全局 FTS + 分面 + Trash/Spam 默认排除 |
 | M2 | `/api/folders` 的 POST/PATCH/DELETE | 文件夹 CRUD/拖拽移动（M1 只有 GET） |
 | M2 | `/api/messages/:id/spam`、`/api/senders/block` | 垃圾标记/阻止发件人 |
+| M2 | `/api/messages/:id/flag`、`/api/messages/bulk` | 旗标/星标与批量已读、移动、删除、归档（M1 只有单封 PATCH/move/delete） |
+| M2 | `/api/io/eml`、`/api/messages/:id/eml` | 单封/多封 `.eml` 导入与导出 |
 | M2 | `/api/settings` 的远程内容放行键/例外表 | 远程内容 allowlist（按消息/站点/发件人） |
 | M3 | `/api/calendar`、`/api/invites` | 本地日历 + ICS + iMIP |
 | M3 | `/api/print`、`/api/export/pdf` | 打印预览/PDF 导出 |
+| M3 | `/api/keys/pgp`、`/api/keys/smime` | OpenPGP / S-MIME 密钥、证书与口令（加密存储，永不回显） |
 | M3 | `/api/io/*` | mbox/vCard/ICS/ZIP 导入导出 |
 | M3 | `/api/extensions`、`/api/themes` | WASM 扩展/主题 |
 | M3 | `/api/search` 的服务端代理参数 | IMAP SEARCH / Graph `$search` + 本地回退 |

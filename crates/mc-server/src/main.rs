@@ -12,6 +12,9 @@ mod workers;
 
 use std::path::PathBuf;
 
+use mc_store::db::Db;
+
+use crate::auth::ApiToken;
 use crate::state::AppState;
 
 #[tokio::main]
@@ -32,7 +35,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     std::fs::create_dir_all(&data_dir)?;
-    let state = AppState::new(data_dir.clone());
+    let db = Db::open(data_dir.join("mailcollect.sqlite"))?;
+    let token = ApiToken::from_env_or_generate();
+    let state = AppState::new(data_dir.clone(), db, token);
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     let address = listener.local_addr()?;
 

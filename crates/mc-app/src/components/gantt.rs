@@ -25,16 +25,10 @@
 //! Everything here is pure, so the drag math is unit-tested without a window:
 //! see the tests at the bottom, including a 100-task layout/hit-test pass.
 
-// Staged DI: `hit_test` and `Edge` are the drag gesture's landing points and
-// are exercised by the unit tests; the drawing layer that publishes
-// `Interaction::Reschedule` arrives with the `canvas` feature, so the items are
-// unreachable from the current widget-only chart. Remove this allow together
-// with the widget fallback.
-#![allow(dead_code)]
-
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Timelike, Utc};
-use iced::widget::{column, container, mouse_area, responsive, row, space, text};
-use iced::{Element, Length, Point, Rectangle};
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text};
+use iced::widget::{column, container, text};
+use iced::{Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme, mouse};
 use mc_shared::api::UpdateTaskInput;
 use mc_shared::domain::{Task, TaskOwner, TaskStatus};
 
@@ -138,7 +132,9 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// The duration of the bar.
+    /// The duration of the bar. The canvas draws the bounds directly; the
+    /// geometry and page tests use this to assert the derived durations.
+    #[cfg(test)]
     #[must_use]
     pub fn duration(&self) -> ChronoDuration {
         self.end - self.start
@@ -337,7 +333,9 @@ impl Layout {
         (self.left + hours * self.px_per_hour()).clamp(self.left, self.right)
     }
 
-    /// The instant at `x`.
+    /// The instant at `x`. The drag math never needs the inverse mapping, so
+    /// this stays with the geometry tests that pin the x⇄time round trip.
+    #[cfg(test)]
     #[must_use]
     pub fn time_at(&self, x: f32) -> DateTime<Utc> {
         let hours = (x - self.left) / self.px_per_hour().max(0.001);
@@ -546,22 +544,406 @@ pub enum Interaction {
         /// Signed offset in minutes (a multiple of [`STEP_MINUTES`]).
         minutes: i64,
     },
+    /// A canvas drag finished and the bar should move to `start..end`.
+    ///
+    /// The program computes the snapped pair with [`reschedule`], so a drag
+    /// and a nudge share one rounding and one one-hour floor; the page turns
+    /// it into the same [`patch`] body a nudge produces.
+    Reschedule {
+        /// Task to move.
+        task_id: String,
+        /// Snapped start.
+        start: DateTime<Utc>,
+        /// Snapped end.
+        end: DateTime<Utc>,
+    },
 }
 
-/// Renders the chart for `zoom`.
+/// The drag in flight: which bar, which gesture, and the snapped preview.
+#[derive(Debug, Clone)]
+struct Drag {
+    /// Index into the entry list.
+    index: usize,
+    /// Body drag or right-edge drag.
+    edge: Edge,
+    /// Pointer x where the press landed (logical pixels).
+    press_x: f32,
+    /// Snapped `(start, end)` under the current pointer.
+    preview: (DateTime<Utc>, DateTime<Utc>),
+}
+
+/// The canvas state: the drag in flight, if any.
+#[derive(Debug, Default)]
+pub struct ChartState {
+    /// `Some` while a bar is being dragged.
+    drag: Option<Drag>,
+}
+
+/// The self-drawn Gantt program (AC-M1-17).
 ///
-/// The layout needs the real width, so the drawing sits behind
-/// [`iced::widget::responsive`]: the widget is rebuilt with the current width
-/// and every bar is placed at its exact pixel offset. Height only depends on
-/// the row count, so the page can size a scrollable around it.
+/// [`Canvas`] hands it the real widget bounds, so the layout is recomputed from
+/// the live width instead of a `responsive` guess. Everything the chart draws
+/// (header, grid, rows, bars, due pins, dependency arrows, today line) and
+/// every gesture (press on the body/right edge, move, release) lives here.
+pub struct Chart<'a, Message> {
+    entries: &'a [Entry],
+    zoom: Zoom,
+    today: DateTime<Utc>,
+    links: Vec<Link>,
+    on_reschedule: Box<dyn Fn(Interaction) -> Message + 'a>,
+}
+
+impl<'a, Message> Chart<'a, Message> {
+    /// Builds the program; every interaction is sent through `on_reschedule`.
+    pub fn new(
+        entries: &'a [Entry],
+        zoom: Zoom,
+        today: DateTime<Utc>,
+        on_reschedule: impl Fn(Interaction) -> Message + 'a,
+    ) -> Self {
+        Self {
+            entries,
+            zoom,
+            today,
+            links: links(entries),
+            on_reschedule: Box::new(on_reschedule),
+        }
+    }
+
+    /// The time⇄pixel mapping for these bounds.
+    fn layout(&self, bounds: Rectangle) -> Layout {
+        Layout::fit(self.entries, self.zoom, bounds.width)
+    }
+
+    fn draw_background(&self, frame: &mut Frame, layout: &Layout) {
+        frame.fill_rectangle(Point::ORIGIN, frame.size(), theme::TOKENS.surface_sunken);
+        // The label column and the header band.
+        frame.fill_rectangle(
+            Point::ORIGIN,
+            Size::new(LABEL_WIDTH, frame.size().height),
+            theme::TOKENS.surface,
+        );
+        frame.fill_rectangle(
+            Point::ORIGIN,
+            Size::new(frame.size().width, HEADER_HEIGHT),
+            theme::TOKENS.accent_soft,
+        );
+        for index in 0..layout.rows {
+            if index % 2 == 1 {
+                let row = layout.row_bounds(index);
+                frame.fill_rectangle(
+                    Point::new(0.0, row.y),
+                    Size::new(frame.size().width, row.height),
+                    theme::TOKENS.surface_sunken,
+                );
+            }
+        }
+    }
+
+    fn draw_ticks(&self, frame: &mut Frame, layout: &Layout) {
+        for (at, x) in layout.ticks(self.zoom) {
+            let line = Path::line(Point::new(x, HEADER_HEIGHT), Point::new(x, layout.height()));
+            frame.stroke(
+                &line,
+                Stroke::default()
+                    .with_color(theme::TOKENS.divider)
+                    .with_width(1.0),
+            );
+            frame.fill_text(Text {
+                content: at.format("%m-%d %H:%M").to_string(),
+                position: Point::new(x + 4.0, 9.0),
+                color: theme::TOKENS.text_faint,
+                size: Pixels::from(10),
+                ..Text::default()
+            });
+        }
+        // The header underline.
+        frame.fill_rectangle(
+            Point::new(0.0, HEADER_HEIGHT - 1.0),
+            Size::new(frame.size().width, 1.0),
+            theme::TOKENS.divider,
+        );
+    }
+
+    fn draw_rows(&self, frame: &mut Frame, layout: &Layout) {
+        for (index, entry) in self.entries.iter().enumerate() {
+            let row = layout.row_bounds(index);
+            frame.fill_text(Text {
+                content: truncate_title(&entry.title),
+                position: Point::new(12.0, row.y + 7.0),
+                color: theme::TOKENS.text,
+                size: Pixels::from(12),
+                max_width: LABEL_WIDTH - 20.0,
+                ..Text::default()
+            });
+            let span = if entry.due_only {
+                format!("—  → {}", format_stamp(entry.end))
+            } else {
+                format!(
+                    "{} → {}",
+                    format_stamp(entry.start),
+                    format_stamp(entry.end)
+                )
+            };
+            frame.fill_text(Text {
+                content: span,
+                position: Point::new(12.0, row.y + 24.0),
+                color: theme::TOKENS.text_faint,
+                size: Pixels::from(10),
+                max_width: LABEL_WIDTH - 20.0,
+                ..Text::default()
+            });
+            frame.fill_rectangle(
+                Point::new(0.0, row.y + row.height - 1.0),
+                Size::new(frame.size().width, 1.0),
+                theme::TOKENS.divider,
+            );
+        }
+    }
+
+    fn draw_links(&self, frame: &mut Frame, layout: &Layout) {
+        for link in &self.links {
+            let (Some(from), Some(to)) = (self.entries.get(link.from), self.entries.get(link.to))
+            else {
+                continue;
+            };
+            let from_bar = layout.bar_bounds(link.from, from);
+            let to_bar = layout.bar_bounds(link.to, to);
+            let start = Point::new(
+                from_bar.x + from_bar.width,
+                from_bar.y + from_bar.height / 2.0,
+            );
+            let end = Point::new(to_bar.x, to_bar.y + to_bar.height / 2.0);
+            let elbow = (start.x + end.x) / 2.0;
+
+            let path = Path::new(|builder| {
+                builder.move_to(start);
+                builder.line_to(Point::new(elbow, start.y));
+                builder.line_to(Point::new(elbow, end.y));
+                builder.line_to(end);
+            });
+            frame.stroke(
+                &path,
+                Stroke::default()
+                    .with_color(theme::TOKENS.iris)
+                    .with_width(1.5),
+            );
+
+            // A small filled head so the direction is readable at a glance.
+            let head = Path::new(|builder| {
+                builder.move_to(end);
+                builder.line_to(Point::new(end.x - 6.0, end.y - 4.0));
+                builder.line_to(Point::new(end.x - 6.0, end.y + 4.0));
+                builder.close();
+            });
+            frame.fill(&head, theme::TOKENS.iris);
+        }
+    }
+
+    fn draw_bars(&self, frame: &mut Frame, layout: &Layout, state: &ChartState) {
+        for (index, entry) in self.entries.iter().enumerate() {
+            let mut bar = layout.bar_bounds(index, entry);
+            let mut fill = if entry.due_only {
+                theme::TOKENS.warning
+            } else if entry.confirmed {
+                theme::TOKENS.accent
+            } else {
+                theme::TOKENS.iris
+            };
+
+            // While dragging, the bar itself follows the pointer (the snapped
+            // preview), so the gesture is visible before the release.
+            if let Some(drag) = state.drag.as_ref().filter(|drag| drag.index == index) {
+                let start = layout.x(drag.preview.0);
+                let end = layout.x(drag.preview.1).max(start + 2.0);
+                bar.x = start;
+                bar.width = end - start;
+                fill = theme::TOKENS.accent_strong;
+            }
+
+            let path = Path::rounded_rectangle(
+                Point::new(bar.x, bar.y),
+                Size::new(bar.width, bar.height),
+                iced::border::radius(6.0),
+            );
+            frame.fill(&path, fill);
+            if !entry.confirmed {
+                frame.stroke(
+                    &path,
+                    Stroke::default()
+                        .with_color(theme::TOKENS.accent_strong)
+                        .with_width(1.5),
+                );
+            }
+
+            if bar.width > 40.0 {
+                frame.fill_text(Text {
+                    content: truncate_title(&entry.title),
+                    position: Point::new(bar.x + 6.0, bar.y + 4.0),
+                    color: theme::TOKENS.text_inverse,
+                    size: Pixels::from(10),
+                    max_width: bar.width - 12.0,
+                    ..Text::default()
+                });
+            }
+
+            // The resize grip makes the right-edge gesture discoverable.
+            if bar.width > RESIZE_GRAB * 2.0 {
+                frame.fill_rectangle(
+                    Point::new(bar.x + bar.width - 4.0, bar.y + 5.0),
+                    Size::new(2.0, bar.height - 10.0),
+                    theme::TOKENS.text_inverse,
+                );
+            }
+
+            // The due marker: a pin on the deadline the bar is measured from.
+            if let Some(due_x) = layout.due_x(entry) {
+                let pin = Path::new(|builder| {
+                    builder.move_to(Point::new(due_x, bar.y - 7.0));
+                    builder.line_to(Point::new(due_x - 5.0, bar.y));
+                    builder.line_to(Point::new(due_x + 5.0, bar.y));
+                    builder.close();
+                });
+                frame.fill(&pin, theme::TOKENS.danger);
+            }
+        }
+    }
+
+    fn draw_today(&self, frame: &mut Frame, layout: &Layout) {
+        if self.today < layout.origin || self.today > layout.horizon {
+            return;
+        }
+        let x = layout.x(self.today);
+        let line = Path::line(Point::new(x, HEADER_HEIGHT), Point::new(x, layout.height()));
+        frame.stroke(
+            &line,
+            Stroke::default()
+                .with_color(theme::TOKENS.today)
+                .with_width(1.5),
+        );
+        frame.fill_text(Text {
+            content: format!("今天 {}", self.today.format("%m-%d")),
+            position: Point::new((x + 4.0).min(frame.size().width - 70.0), 4.0),
+            color: theme::TOKENS.today,
+            size: Pixels::from(10),
+            ..Text::default()
+        });
+    }
+}
+
+impl<Message: Clone> canvas::Program<Message> for Chart<'_, Message> {
+    type State = ChartState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let layout = self.layout(bounds);
+
+        match event {
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let point = cursor.position_in(bounds)?;
+                let hit = hit_test(self.entries, &layout, point)?;
+                let entry = self.entries.get(hit.index)?;
+                state.drag = Some(Drag {
+                    index: hit.index,
+                    edge: hit.edge,
+                    press_x: point.x,
+                    preview: (entry.start, entry.end),
+                });
+                Some(canvas::Action::capture())
+            }
+            canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let drag = state.drag.as_mut()?;
+                let entry = self.entries.get(drag.index)?;
+                let point = cursor.position_from(Point::new(bounds.x, bounds.y))?;
+                let delta_hours = (point.x - drag.press_x) / layout.px_per_hour().max(0.001);
+                drag.preview = reschedule(entry, drag.edge, delta_hours);
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                let drag = state.drag.take()?;
+                let entry = self.entries.get(drag.index)?;
+                let (start, end) = drag.preview;
+                let interaction = if start == entry.start && end == entry.end {
+                    Interaction::Select {
+                        task_id: entry.task_id.clone(),
+                    }
+                } else {
+                    Interaction::Reschedule {
+                        task_id: entry.task_id.clone(),
+                        start,
+                        end,
+                    }
+                };
+                Some(canvas::Action::publish((self.on_reschedule)(interaction)).and_capture())
+            }
+            canvas::Event::Mouse(mouse::Event::CursorLeft) => {
+                state.drag = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let layout = self.layout(bounds);
+        let mut frame = Frame::new(renderer, bounds.size());
+        self.draw_background(&mut frame, &layout);
+        self.draw_ticks(&mut frame, &layout);
+        self.draw_rows(&mut frame, &layout);
+        self.draw_links(&mut frame, &layout);
+        self.draw_bars(&mut frame, &layout, state);
+        self.draw_today(&mut frame, &layout);
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if state.drag.is_some() {
+            return mouse::Interaction::Grabbing;
+        }
+        let Some(point) = cursor.position_in(bounds) else {
+            return mouse::Interaction::default();
+        };
+        let layout = self.layout(bounds);
+        match hit_test(self.entries, &layout, point) {
+            Some(Hit {
+                edge: Edge::End, ..
+            }) => mouse::Interaction::ResizingHorizontally,
+            Some(Hit {
+                edge: Edge::Body, ..
+            }) => mouse::Interaction::Grab,
+            None => mouse::Interaction::default(),
+        }
+    }
+}
+
+/// Renders the chart for `zoom` as a real canvas (AC-M1-17).
+///
+/// The canvas receives the live widget bounds, so the layout follows the
+/// scrolled width without a `responsive` pass; the page sizes a scrollable
+/// around the fixed row height.
 pub fn chart<'a, Message: Clone + 'a>(
     entries: &'a [Entry],
     zoom: Zoom,
     today: DateTime<Utc>,
     on_reschedule: impl Fn(Interaction) -> Message + 'a,
 ) -> Element<'a, Message> {
-    let height = HEADER_HEIGHT + entries.len() as f32 * (ROW_HEIGHT + 2.0) + 10.0;
-
     if entries.is_empty() {
         return container(
             column![
@@ -582,162 +964,10 @@ pub fn chart<'a, Message: Clone + 'a>(
         .into();
     }
 
-    responsive(move |size| {
-        let layout = Layout::fit(entries, zoom, size.width);
-        build(entries, &layout, zoom, today, &on_reschedule).into()
-    })
-    .width(Length::Fill)
-    .height(Length::Fixed(height))
-    .into()
-}
-
-fn build<'a, Message: Clone + 'a>(
-    entries: &'a [Entry],
-    layout: &Layout,
-    zoom: Zoom,
-    today: DateTime<Utc>,
-    on_reschedule: &(impl Fn(Interaction) -> Message + 'a),
-) -> iced::widget::Column<'a, Message> {
-    let mut body = column![].spacing(2).width(Length::Fill);
-
-    let mut header = row![container(text("")).width(Length::Fixed(LABEL_WIDTH))]
-        .height(Length::Fixed(HEADER_HEIGHT))
-        .align_y(iced::Center);
-    let mut cursor = LABEL_WIDTH;
-    for (at, x) in layout.ticks(zoom) {
-        let gap = (x - cursor).max(0.0);
-        if gap > 0.0 {
-            header = header.push(space::horizontal().width(Length::Fixed(gap)));
-        }
-        header = header.push(
-            text(at.format("%m-%d %H:%M").to_string())
-                .size(10)
-                .color(theme::TOKENS.text_faint),
-        );
-        cursor = x + 62.0;
-    }
-    header = header.push(space::horizontal().width(Length::Fill));
-    header = header.push(
-        text(format!("今天 {}", today.format("%m-%d")))
-            .size(10)
-            .color(theme::TOKENS.today),
-    );
-    body = body.push(header);
-
-    for (index, entry) in entries.iter().enumerate() {
-        body = body.push(row_cell(entry, index, layout, on_reschedule));
-    }
-
-    body
-}
-
-fn row_cell<'a, Message: Clone + 'a>(
-    entry: &'a Entry,
-    index: usize,
-    layout: &Layout,
-    on_reschedule: &(impl Fn(Interaction) -> Message + 'a),
-) -> Element<'a, Message> {
-    let bar = layout.bar_bounds(index, entry);
-    let offset = (bar.x - LABEL_WIDTH).max(0.0);
-
-    let label = column![
-        text(truncate_title(&entry.title))
-            .size(12)
-            .color(theme::TOKENS.text),
-        text(match entry.due_only {
-            true => format!("—  → {}", format_stamp(entry.end)),
-            false => format!(
-                "{} → {}",
-                format_stamp(entry.start),
-                format_stamp(entry.end)
-            ),
-        })
-        .size(10)
-        .color(theme::TOKENS.text_faint),
-    ]
-    .spacing(2)
-    .width(Length::Fixed(LABEL_WIDTH - 8.0));
-
-    let mut cell = row![container(label).width(Length::Fixed(LABEL_WIDTH))]
+    let height = HEADER_HEIGHT + entries.len() as f32 * ROW_HEIGHT + 12.0;
+    Canvas::new(Chart::new(entries, zoom, today, on_reschedule))
         .width(Length::Fill)
-        .height(Length::Fixed(ROW_HEIGHT))
-        .align_y(iced::Center);
-
-    if offset > 0.0 {
-        cell = cell.push(space::horizontal().width(Length::Fixed(offset)));
-    }
-
-    cell = cell.push(bar_view(entry, bar.width, on_reschedule));
-    cell = cell.push(space::horizontal().width(Length::Fill));
-
-    container(cell)
-        .width(Length::Fill)
-        .height(Length::Fixed(ROW_HEIGHT))
-        .padding([0, 0])
-        .style(move |t| {
-            if index.is_multiple_of(2) {
-                theme::sunken_style(t)
-            } else {
-                iced::widget::container::Style {
-                    text_color: Some(theme::TOKENS.text),
-                    ..iced::widget::container::Style::default()
-                }
-            }
-        })
-        .into()
-}
-
-fn bar_view<'a, Message: Clone + 'a>(
-    entry: &'a Entry,
-    width: f32,
-    on_reschedule: &(impl Fn(Interaction) -> Message + 'a),
-) -> Element<'a, Message> {
-    let width = width.max(8.0);
-    let fill = if entry.due_only {
-        theme::TOKENS.warning
-    } else if entry.confirmed {
-        theme::TOKENS.accent
-    } else {
-        theme::TOKENS.iris
-    };
-    let deadline = entry.due_at.is_some();
-
-    let body = container(
-        row![
-            text(truncate_title(&entry.title))
-                .size(10)
-                .color(theme::TOKENS.text_inverse),
-            space::horizontal(),
-            if deadline {
-                text("到期").size(9).color(theme::TOKENS.text_inverse)
-            } else {
-                text("").size(9)
-            },
-        ]
-        .padding([0, 6])
-        .align_y(iced::Center),
-    )
-    .width(Length::Fixed(width))
-    .height(Length::Fixed(BAR_HEIGHT))
-    .style(move |_t| iced::widget::container::Style {
-        background: Some(iced::Background::Color(fill)),
-        text_color: Some(theme::TOKENS.text_inverse),
-        border: iced::Border {
-            color: if entry.confirmed {
-                fill
-            } else {
-                theme::TOKENS.accent_strong
-            },
-            width: 1.0,
-            radius: iced::border::radius(6.0),
-        },
-        ..iced::widget::container::Style::default()
-    });
-
-    mouse_area(body)
-        .on_press(on_reschedule(Interaction::Select {
-            task_id: entry.task_id.clone(),
-        }))
+        .height(Length::Fixed(height))
         .into()
 }
 
@@ -1129,6 +1359,151 @@ mod tests {
                 "row {index} must hit itself"
             );
         }
+    }
+
+    use iced::widget::canvas::Program as _;
+
+    fn chart_program(rows: &[Entry]) -> Chart<'_, Interaction> {
+        Chart::new(
+            rows,
+            Zoom::Week,
+            parse_stamp("2026-11-02T03:00:00Z").expect("today"),
+            |interaction| interaction,
+        )
+    }
+
+    fn program_bounds() -> Rectangle {
+        Rectangle::new(Point::ORIGIN, Size::new(1200.0, 400.0))
+    }
+
+    fn press_at(
+        program: &Chart<'_, Interaction>,
+        state: &mut ChartState,
+        bounds: Rectangle,
+        point: Point,
+    ) {
+        let event = canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let action = program.update(state, &event, bounds, mouse::Cursor::Available(point));
+        assert!(action.is_some(), "a press on a bar must be captured");
+    }
+
+    fn move_to(
+        program: &Chart<'_, Interaction>,
+        state: &mut ChartState,
+        bounds: Rectangle,
+        point: Point,
+    ) {
+        let event = canvas::Event::Mouse(mouse::Event::CursorMoved { position: point });
+        let action = program.update(state, &event, bounds, mouse::Cursor::Available(point));
+        assert!(
+            action.is_some(),
+            "a move during a drag must request a redraw"
+        );
+    }
+
+    fn release_at(
+        program: &Chart<'_, Interaction>,
+        state: &mut ChartState,
+        bounds: Rectangle,
+        point: Point,
+    ) -> Option<Interaction> {
+        let event = canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let action = program.update(state, &event, bounds, mouse::Cursor::Available(point))?;
+        let (message, _, _) = action.into_inner();
+        message
+    }
+
+    #[test]
+    fn canvas_body_drag_publishes_a_reschedule() {
+        let rows = entries(
+            &[window_task(
+                "a",
+                "2026-11-02T01:00:00Z",
+                "2026-11-02T05:00:00Z",
+            )],
+            false,
+        );
+        let program = chart_program(&rows);
+        let bounds = program_bounds();
+        let layout = Layout::fit(&rows, Zoom::Week, bounds.width);
+        let bar = layout.bar_bounds(0, &rows[0]);
+        let press = Point::new(bar.x + bar.width / 2.0, bar.y + bar.height / 2.0);
+        let moved = Point::new(press.x + layout.px_per_hour(), press.y);
+        let mut state = ChartState::default();
+
+        press_at(&program, &mut state, bounds, press);
+        move_to(&program, &mut state, bounds, moved);
+        let published = release_at(&program, &mut state, bounds, moved).expect("publishes");
+
+        assert_eq!(
+            published,
+            Interaction::Reschedule {
+                task_id: "a".to_owned(),
+                start: parse_stamp("2026-11-02T02:00:00Z").expect("start"),
+                end: parse_stamp("2026-11-02T06:00:00Z").expect("end"),
+            }
+        );
+        assert!(state.drag.is_none(), "the drag ends on release");
+    }
+
+    #[test]
+    fn canvas_edge_drag_changes_only_the_duration() {
+        let rows = entries(
+            &[window_task(
+                "a",
+                "2026-11-02T01:00:00Z",
+                "2026-11-02T05:00:00Z",
+            )],
+            false,
+        );
+        let program = chart_program(&rows);
+        let bounds = program_bounds();
+        let layout = Layout::fit(&rows, Zoom::Week, bounds.width);
+        let bar = layout.bar_bounds(0, &rows[0]);
+        let press = Point::new(bar.x + bar.width - 2.0, bar.y + bar.height / 2.0);
+        let moved = Point::new(press.x + layout.px_per_hour(), press.y);
+        let mut state = ChartState::default();
+
+        press_at(&program, &mut state, bounds, press);
+        move_to(&program, &mut state, bounds, moved);
+        let published = release_at(&program, &mut state, bounds, moved).expect("publishes");
+
+        assert_eq!(
+            published,
+            Interaction::Reschedule {
+                task_id: "a".to_owned(),
+                start: parse_stamp("2026-11-02T01:00:00Z").expect("start"),
+                end: parse_stamp("2026-11-02T06:00:00Z").expect("end"),
+            }
+        );
+    }
+
+    #[test]
+    fn canvas_click_without_movement_selects_the_bar() {
+        let rows = entries(
+            &[window_task(
+                "a",
+                "2026-11-02T01:00:00Z",
+                "2026-11-02T05:00:00Z",
+            )],
+            false,
+        );
+        let program = chart_program(&rows);
+        let bounds = program_bounds();
+        let layout = Layout::fit(&rows, Zoom::Week, bounds.width);
+        let bar = layout.bar_bounds(0, &rows[0]);
+        let press = Point::new(bar.x + bar.width / 2.0, bar.y + bar.height / 2.0);
+        let mut state = ChartState::default();
+
+        press_at(&program, &mut state, bounds, press);
+        let published = release_at(&program, &mut state, bounds, press).expect("publishes");
+
+        assert_eq!(
+            published,
+            Interaction::Select {
+                task_id: "a".to_owned(),
+            }
+        );
     }
 
     #[test]

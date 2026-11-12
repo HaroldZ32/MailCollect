@@ -371,6 +371,19 @@ impl TimelinePage {
                 };
                 (task_id, input)
             }
+            Interaction::Reschedule {
+                task_id,
+                start,
+                end,
+            } => {
+                // The canvas drag already snapped the pair with the shared
+                // `reschedule` math; turn it into the same PATCH body a nudge
+                // produces (due task: dueAt; window task: window pair).
+                let Some(entry) = self.rows.iter().find(|entry| entry.task_id == task_id) else {
+                    return Task::none();
+                };
+                (task_id, gantt::patch(entry, start, end))
+            }
         };
 
         let Some(client) = self.client.clone() else {

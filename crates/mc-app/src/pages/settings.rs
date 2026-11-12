@@ -23,16 +23,19 @@ use iced::widget::{
 };
 use iced::{Element, Length, Task};
 use mc_shared::api::{
-    AccountView, AppSettings, CreateAccountInput, LlmConfigInput, LlmConfigView, LlmTestInput,
+    AccountSendInput, AccountView, AppSettings, AutodiscoverResponse, CreateAccountInput,
+    DiscoverAccountInput, DiscoverAccountResponse, LlmConfigInput, LlmConfigView, LlmTestInput,
     LlmTestResponse, RemoteContentDefault, SettingsResponse, UpdateAccountInput,
     UpdateSettingsInput, UpsertProfileInput, VerifyAccountResponse,
 };
-use mc_shared::domain::{LlmProtocol, MailProvider, UserProfile};
+use mc_shared::domain::{LlmProtocol, MailAuthMode, MailProvider, UserProfile};
 use serde::Deserialize;
 
 use crate::net::{ApiClient, path_segment};
 use crate::pages::onboarding::{
-    DEFAULT_TIMEZONE, PROTOCOL_CHOICES, PROVIDER_CHOICES, ProtocolChoice, ProviderChoice,
+    AUTH_CHOICES, AuthChoice, DEFAULT_GRAPH_TENANT, DEFAULT_TIMEZONE, PROTOCOL_CHOICES,
+    PROVIDER_CHOICES, ProtocolChoice, ProviderChoice, SecretInput, auth_mode_wire, default_port,
+    parse_port,
 };
 use crate::theme::{self, Severity};
 
@@ -130,6 +133,8 @@ pub enum Notice {
     Info(String),
     /// A write landed.
     Success(String),
+    /// The action completed but needs attention.
+    Warning(String),
     /// A write, validation or probe failed.
     Error(String),
 }
@@ -141,6 +146,7 @@ impl Notice {
         match self {
             Self::Info(_) => Severity::Info,
             Self::Success(_) => Severity::Success,
+            Self::Warning(_) => Severity::Warning,
             Self::Error(_) => Severity::Danger,
         }
     }
@@ -149,7 +155,9 @@ impl Notice {
     #[must_use]
     pub fn text(&self) -> &str {
         match self {
-            Self::Info(text) | Self::Success(text) | Self::Error(text) => text,
+            Self::Info(text) | Self::Success(text) | Self::Warning(text) | Self::Error(text) => {
+                text
+            }
         }
     }
 }
@@ -191,6 +199,121 @@ pub struct OkResponse {
     ok: bool,
 }
 
+/* ---------------------------------- account edit ---------------------------- */
+
+/// One editable text field of the account edit form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditField {
+    /// Account label.
+    Label,
+    /// IMAP/POP3 host.
+    Host,
+    /// IMAP/POP3 port.
+    Port,
+    /// IMAP/POP3 login user.
+    User,
+    /// Graph Azure application id.
+    ClientId,
+    /// Graph authority tenant.
+    Tenant,
+    /// EWS endpoint.
+    EwsUrl,
+    /// EWS NTLM domain.
+    EwsDomain,
+    /// SMTP host.
+    SmtpHost,
+    /// SMTP port.
+    SmtpPort,
+    /// SMTP auth user.
+    SmtpUser,
+    /// Plain-text signature.
+    Signature,
+    /// `From` display name.
+    DisplayName,
+}
+
+/// The §4.2 edit form: label, outbound settings, secret rotation and — only on
+/// request — a full replacement of the non-secret inbound config.
+#[derive(Debug, Clone)]
+pub struct AccountEdit {
+    id: String,
+    provider: MailProvider,
+    label: String,
+    host: String,
+    port: String,
+    tls: bool,
+    user: String,
+    client_id: String,
+    tenant: String,
+    ews_url: String,
+    auth_mode: MailAuthMode,
+    ews_domain: String,
+    replace_config: bool,
+    smtp_host: String,
+    smtp_port: String,
+    smtp_secure: bool,
+    smtp_user: String,
+    smtp_secret: SecretInput,
+    signature: String,
+    display_name: String,
+    secret: SecretInput,
+}
+
+impl AccountEdit {
+    /// Opens the form for `account`. The inbound connection fields are unknown
+    /// (the read model deliberately omits the config map), so replacing them is
+    /// an explicit, separate choice.
+    #[must_use]
+    pub fn from_account(account: &AccountView) -> Self {
+        let send = account.send.as_ref();
+        Self {
+            id: account.id.clone(),
+            provider: account.provider,
+            label: account.label.clone(),
+            host: String::new(),
+            port: default_port(account.provider, true).to_owned(),
+            tls: true,
+            user: String::new(),
+            client_id: String::new(),
+            tenant: String::new(),
+            ews_url: String::new(),
+            auth_mode: MailAuthMode::Password,
+            ews_domain: String::new(),
+            replace_config: false,
+            smtp_host: send
+                .and_then(|send| send.smtp_host.clone())
+                .unwrap_or_default(),
+            smtp_port: send
+                .and_then(|send| send.smtp_port)
+                .map(|port| port.to_string())
+                .unwrap_or_default(),
+            smtp_secure: send.is_some_and(|send| send.smtp_secure),
+            smtp_user: send
+                .and_then(|send| send.smtp_user.clone())
+                .unwrap_or_default(),
+            smtp_secret: SecretInput::default(),
+            signature: account.signature.clone().unwrap_or_default(),
+            display_name: account.display_name.clone().unwrap_or_default(),
+            secret: SecretInput::default(),
+        }
+    }
+
+    fn config_map(&self) -> Result<std::collections::BTreeMap<String, String>, &'static str> {
+        connection_config(&ConnectionFields {
+            provider: self.provider,
+            host: &self.host,
+            port: &self.port,
+            tls: self.tls,
+            user: &self.user,
+            client_id: &self.client_id,
+            tenant: &self.tenant,
+            ews_url: &self.ews_url,
+            auth_mode: self.auth_mode,
+            ews_domain: &self.ews_domain,
+        })
+    }
+}
+
 /* --------------------------------- messages --------------------------------- */
 
 /// Everything the settings page reacts to.
@@ -226,12 +349,34 @@ pub enum Message {
     /* accounts */
     /// Receive protocol of the new account.
     AccountProviderSelected(ProviderChoice),
+    /// IMAP/POP3 server host of the new account.
+    AccountHostChanged(String),
+    /// IMAP/POP3 server port of the new account.
+    AccountPortChanged(String),
+    /// IMAP/POP3 implicit-TLS toggle of the new account.
+    AccountTlsToggled(bool),
+    /// IMAP/POP3 login user of the new account.
+    AccountUserChanged(String),
+    /// Graph Azure application id of the new account.
+    AccountClientIdChanged(String),
+    /// Graph authority tenant of the new account.
+    AccountTenantChanged(String),
+    /// EWS endpoint of the new account.
+    AccountEwsUrlChanged(String),
+    /// EWS auth mode of the new account.
+    AccountAuthModeSelected(AuthChoice),
+    /// EWS NTLM domain of the new account.
+    AccountEwsDomainChanged(String),
+    /// Probe Autodiscover before creating the account.
+    AccountDiscoverRequested,
+    /// `POST /api/accounts/discover` settled.
+    AccountDiscovered(Result<Box<DiscoverAccountResponse>, String>),
     /// Label of the new account.
     AccountLabelChanged(String),
     /// Address of the new account.
     AccountEmailChanged(String),
     /// Password of the new account (write-only).
-    AccountSecretChanged(String),
+    AccountSecretChanged(SecretInput),
     /// Create the account.
     AccountSubmitted,
     /// `POST /api/accounts` settled.
@@ -263,6 +408,37 @@ pub enum Message {
         /// The call outcome.
         result: Result<(), String>,
     },
+    /// Probe Autodiscover against one stored account.
+    AccountAutodiscoverRequested(String),
+    /// `POST /api/accounts/:id/autodiscover` settled.
+    AccountAutodiscovered {
+        /// The account the probe answered for.
+        id: String,
+        /// The probe outcome.
+        result: Result<Box<AutodiscoverResponse>, String>,
+    },
+    /// Open the edit form for one account.
+    AccountEditRequested(AccountView),
+    /// Close the edit form without writing.
+    AccountEditClosed,
+    /// One edit text field changed.
+    AccountEditChanged(EditField, String),
+    /// The edit form's inbound secret rotation changed (write-only).
+    AccountEditSecretChanged(SecretInput),
+    /// The edit form's SMTP password changed (write-only).
+    AccountEditSmtpSecretChanged(SecretInput),
+    /// Replace the whole inbound config when the edit form is saved.
+    AccountEditReplaceConfig(bool),
+    /// The edit form's implicit-TLS toggle changed.
+    AccountEditTlsToggled(bool),
+    /// The edit form's EWS auth mode changed.
+    AccountEditAuthSelected(AuthChoice),
+    /// The edit form's SMTP implicit-TLS toggle changed.
+    AccountEditSmtpTlsToggled(bool),
+    /// Save the edit form through `PATCH /api/accounts/:id`.
+    AccountEditSubmitted,
+    /// `PATCH /api/accounts/:id` settled for the edit form.
+    AccountEdited(Result<AccountEnvelope, String>),
     /* llm */
     /// Wire protocol of the new provider.
     LlmProtocolSelected(ProtocolChoice),
@@ -273,7 +449,7 @@ pub enum Message {
     /// Model of the new provider.
     LlmModelChanged(String),
     /// API key of the new provider (write-only).
-    LlmApiKeyChanged(String),
+    LlmApiKeyChanged(SecretInput),
     /// Probe the gateway.
     LlmTestRequested,
     /// `POST /api/llm/test` settled.
@@ -338,13 +514,24 @@ pub struct SettingsPage {
     account_provider: MailProvider,
     account_label: String,
     account_email: String,
-    account_secret: String,
+    account_host: String,
+    account_port: String,
+    account_tls: bool,
+    account_user: String,
+    account_client_id: String,
+    account_tenant: String,
+    account_ews_url: String,
+    account_auth_mode: MailAuthMode,
+    account_ews_domain: String,
+    account_secret: SecretInput,
+    account_discovery: Option<String>,
+    editing: Option<AccountEdit>,
     llm_configs: Vec<LlmConfigView>,
     llm_protocol: LlmProtocol,
     llm_label: String,
     llm_base_url: String,
     llm_model: String,
-    llm_api_key: String,
+    llm_api_key: SecretInput,
     events: Vec<SettingsEvent>,
 }
 
@@ -368,13 +555,24 @@ impl SettingsPage {
             account_provider: MailProvider::Imap,
             account_label: String::new(),
             account_email: String::new(),
-            account_secret: String::new(),
+            account_host: String::new(),
+            account_port: default_port(MailProvider::Imap, true).to_owned(),
+            account_tls: true,
+            account_user: String::new(),
+            account_client_id: String::new(),
+            account_tenant: String::new(),
+            account_ews_url: String::new(),
+            account_auth_mode: MailAuthMode::Password,
+            account_ews_domain: String::new(),
+            account_secret: SecretInput::default(),
+            account_discovery: None,
+            editing: None,
             llm_configs: Vec::new(),
             llm_protocol: LlmProtocol::OpenaiCompatible,
             llm_label: String::new(),
             llm_base_url: String::new(),
             llm_model: String::new(),
-            llm_api_key: String::new(),
+            llm_api_key: SecretInput::default(),
             events: Vec::new(),
         }
     }
@@ -419,25 +617,34 @@ impl SettingsPage {
     }
 
     /// Reads every section; the shell calls this on first mount.
-    pub fn load(&self) -> Task<Message> {
+    ///
+    /// Without a client the page marks the read as finished and surfaces the
+    /// offline reason instead of showing "正在加载" forever.
+    pub fn load(&mut self) -> Task<Message> {
         match self.client.clone() {
-            Some(client) => Task::batch([
-                Task::perform(fetch_settings(client.clone()), Message::SettingsLoaded),
-                Task::perform(fetch_profile(client.clone()), Message::ProfileLoaded),
-                Task::perform(fetch_accounts(client.clone()), Message::AccountsLoaded),
-                Task::perform(fetch_llm(client), Message::LlmLoaded),
-            ]),
-            None => Task::none(),
+            Some(client) => {
+                self.loaded = false;
+                Task::batch([
+                    Task::perform(fetch_settings(client.clone()), Message::SettingsLoaded),
+                    Task::perform(fetch_profile(client.clone()), Message::ProfileLoaded),
+                    Task::perform(fetch_accounts(client.clone()), Message::AccountsLoaded),
+                    Task::perform(fetch_llm(client), Message::LlmLoaded),
+                ])
+            }
+            None => {
+                self.loaded = true;
+                self.notice = Some(Notice::Error(
+                    "本地服务未连接，无法读取设置。请先启动 mc-server。".to_owned(),
+                ));
+                Task::none()
+            }
         }
     }
 
     /// The page reducer.
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::LoadAll | Message::Retry => {
-                self.loaded = false;
-                return self.load();
-            }
+            Message::LoadAll | Message::Retry => return self.load(),
             Message::SectionSelected(section) => {
                 self.section = section;
                 self.busy = false;
@@ -476,7 +683,35 @@ impl SettingsPage {
                 self.notice = Some(Notice::Success("个人档案已保存。".to_owned()));
             }
             Message::ProfileSaved(Err(error)) => self.failed(error),
-            Message::AccountProviderSelected(choice) => self.account_provider = choice.0,
+            Message::AccountProviderSelected(choice) => {
+                self.account_provider = choice.0;
+                if self.account_port.trim().is_empty()
+                    || crate::pages::onboarding::is_known_default_port(&self.account_port)
+                {
+                    self.account_port = default_port(choice.0, self.account_tls).to_owned();
+                }
+            }
+            Message::AccountHostChanged(value) => self.account_host = value,
+            Message::AccountPortChanged(value) => self.account_port = value,
+            Message::AccountTlsToggled(value) => {
+                self.account_tls = value;
+                if crate::pages::onboarding::is_known_default_port(&self.account_port) {
+                    self.account_port =
+                        default_port(self.account_provider, self.account_tls).to_owned();
+                }
+            }
+            Message::AccountUserChanged(value) => self.account_user = value,
+            Message::AccountClientIdChanged(value) => self.account_client_id = value,
+            Message::AccountTenantChanged(value) => self.account_tenant = value,
+            Message::AccountEwsUrlChanged(value) => self.account_ews_url = value,
+            Message::AccountAuthModeSelected(choice) => self.account_auth_mode = choice.0,
+            Message::AccountEwsDomainChanged(value) => self.account_ews_domain = value,
+            Message::AccountDiscoverRequested => return self.discover(),
+            Message::AccountDiscovered(Ok(response)) => {
+                self.busy = false;
+                self.apply_discovery(&response);
+            }
+            Message::AccountDiscovered(Err(error)) => self.failed(error),
             Message::AccountLabelChanged(value) => self.account_label = value,
             Message::AccountEmailChanged(value) => self.account_email = value,
             Message::AccountSecretChanged(value) => self.account_secret = value,
@@ -525,6 +760,101 @@ impl SettingsPage {
                 }
                 Err(error) => self.failed(error),
             },
+            Message::AccountAutodiscoverRequested(id) => return self.autodiscover(id),
+            Message::AccountAutodiscovered { id, result } => {
+                self.busy = false;
+                self.notice = Some(match result {
+                    Ok(response) if response.ok => {
+                        if let Some(form) = self.editing.as_mut()
+                            && form.id == id
+                            && response.ews_url.is_some()
+                        {
+                            form.ews_url = response.ews_url.clone().unwrap_or_default();
+                            form.auth_mode = response.auth_mode.unwrap_or(MailAuthMode::Password);
+                            form.replace_config = true;
+                        }
+                        Notice::Success(format!("{id} 自动发现：{}", response.detail))
+                    }
+                    Ok(response) => {
+                        Notice::Warning(format!("{id} 未发现可用配置：{}", response.detail))
+                    }
+                    Err(error) => Notice::Error(error),
+                });
+            }
+            Message::AccountEditRequested(account) => {
+                self.editing = Some(AccountEdit::from_account(&account));
+                self.notice = None;
+            }
+            Message::AccountEditClosed => self.editing = None,
+            Message::AccountEditChanged(field, value) => {
+                if let Some(form) = self.editing.as_mut() {
+                    match field {
+                        EditField::Label => form.label = value,
+                        EditField::Host => form.host = value,
+                        EditField::Port => form.port = value,
+                        EditField::User => form.user = value,
+                        EditField::ClientId => form.client_id = value,
+                        EditField::Tenant => form.tenant = value,
+                        EditField::EwsUrl => form.ews_url = value,
+                        EditField::EwsDomain => form.ews_domain = value,
+                        EditField::SmtpHost => form.smtp_host = value,
+                        EditField::SmtpPort => form.smtp_port = value,
+                        EditField::SmtpUser => form.smtp_user = value,
+                        EditField::Signature => form.signature = value,
+                        EditField::DisplayName => form.display_name = value,
+                    }
+                }
+            }
+            Message::AccountEditSecretChanged(secret) => {
+                if let Some(form) = self.editing.as_mut() {
+                    form.secret = secret;
+                }
+            }
+            Message::AccountEditSmtpSecretChanged(secret) => {
+                if let Some(form) = self.editing.as_mut() {
+                    form.smtp_secret = secret;
+                }
+            }
+            Message::AccountEditReplaceConfig(value) => {
+                if let Some(form) = self.editing.as_mut() {
+                    form.replace_config = value;
+                }
+            }
+            Message::AccountEditTlsToggled(value) => {
+                if let Some(form) = self.editing.as_mut() {
+                    form.tls = value;
+                    if crate::pages::onboarding::is_known_default_port(&form.port) {
+                        form.port = default_port(form.provider, value).to_owned();
+                    }
+                }
+            }
+            Message::AccountEditAuthSelected(choice) => {
+                if let Some(form) = self.editing.as_mut() {
+                    form.auth_mode = choice.0;
+                }
+            }
+            Message::AccountEditSmtpTlsToggled(value) => {
+                if let Some(form) = self.editing.as_mut() {
+                    form.smtp_secure = value;
+                }
+            }
+            Message::AccountEditSubmitted => return self.submit_edit(),
+            Message::AccountEdited(Ok(envelope)) => {
+                self.busy = false;
+                self.editing = None;
+                let updated = envelope.account;
+                if let Some(row) = self
+                    .accounts
+                    .iter_mut()
+                    .find(|account| account.id == updated.id)
+                {
+                    *row = updated;
+                } else {
+                    self.accounts.push(updated);
+                }
+                self.notice = Some(Notice::Success("账号已更新。".to_owned()));
+            }
+            Message::AccountEdited(Err(error)) => self.failed(error),
             Message::LlmProtocolSelected(choice) => self.llm_protocol = choice.0,
             Message::LlmLabelChanged(value) => self.llm_label = value,
             Message::LlmBaseUrlChanged(value) => self.llm_base_url = value,
@@ -656,6 +986,24 @@ impl SettingsPage {
             ));
             return Task::none();
         }
+        let config = match connection_config(&ConnectionFields {
+            provider: self.account_provider,
+            host: &self.account_host,
+            port: &self.account_port,
+            tls: self.account_tls,
+            user: &self.account_user,
+            client_id: &self.account_client_id,
+            tenant: &self.account_tenant,
+            ews_url: &self.account_ews_url,
+            auth_mode: self.account_auth_mode,
+            ews_domain: &self.account_ews_domain,
+        }) {
+            Ok(config) => config,
+            Err(reason) => {
+                self.notice = Some(Notice::Error(reason.to_owned()));
+                return Task::none();
+            }
+        };
         let label = self.account_label.trim();
         let input = CreateAccountInput {
             provider: self.account_provider,
@@ -665,8 +1013,8 @@ impl SettingsPage {
                 label.to_owned()
             },
             email: email.to_owned(),
-            config: std::collections::BTreeMap::new(),
-            secret: self.account_secret.clone(),
+            config,
+            secret: self.account_secret.as_str().to_owned(),
             send: None,
         };
         let Some(client) = self.begin() else {
@@ -675,11 +1023,86 @@ impl SettingsPage {
         Task::perform(create_account(client, input), Message::AccountSaved)
     }
 
-    fn verify_account(&mut self, id: String) -> Task<Message> {
+    /// Probes Autodiscover for the address before the account exists.
+    fn discover(&mut self) -> Task<Message> {
+        let email = self.account_email.trim();
+        if !looks_like_address(email) {
+            self.notice = Some(Notice::Error("先填写邮箱地址，再探测服务器。".to_owned()));
+            return Task::none();
+        }
+        let input = DiscoverAccountInput {
+            email: email.to_owned(),
+            secret: (!self.account_secret.is_empty())
+                .then(|| self.account_secret.as_str().to_owned()),
+            provider_hint: Some(self.account_provider),
+        };
         let Some(client) = self.begin() else {
             return Task::none();
         };
-        Task::perform(verify_account(client, id.clone()), move |result| {
+        Task::perform(discover_account(client, input), Message::AccountDiscovered)
+    }
+
+    /// Fills the create form from a discovery answer.
+    fn apply_discovery(&mut self, response: &DiscoverAccountResponse) {
+        if let Some(provider) = response.provider {
+            self.account_provider = provider;
+        }
+        if let Some(url) = response.config.get("ewsUrl") {
+            self.account_ews_url.clone_from(url);
+        }
+        if let Some(client_id) = response.config.get("clientId") {
+            self.account_client_id.clone_from(client_id);
+        }
+        if let Some(host) = response.config.get("host") {
+            self.account_host.clone_from(host);
+        }
+        if let Some(port) = response.config.get("port") {
+            self.account_port.clone_from(port);
+        }
+        self.account_discovery = Some(response.detail.clone());
+        self.notice = Some(if response.ok && response.provider.is_some() {
+            Notice::Success(format!("探测完成：{}", response.detail))
+        } else if response.ok {
+            Notice::Info(response.detail.clone())
+        } else {
+            Notice::Warning(response.detail.clone())
+        });
+    }
+
+    /// Re-probes an existing account (the server route needs no body).
+    fn autodiscover(&mut self, id: String) -> Task<Message> {
+        let Some(client) = self.begin() else {
+            return Task::none();
+        };
+        Task::perform(autodiscover_account(client, id.clone()), move |result| {
+            Message::AccountAutodiscovered { id, result }
+        })
+    }
+
+    /// Saves the §4.2 edit form as one PATCH.
+    fn submit_edit(&mut self) -> Task<Message> {
+        let Some(form) = self.editing.clone() else {
+            return Task::none();
+        };
+        let input = match edit_input(&form) {
+            Ok(input) => input,
+            Err(reason) => {
+                self.notice = Some(Notice::Error(reason.to_owned()));
+                return Task::none();
+            }
+        };
+        let id = form.id;
+        let Some(client) = self.begin() else {
+            return Task::none();
+        };
+        Task::perform(edit_account(client, id, input), Message::AccountEdited)
+    }
+
+    fn verify_account(&mut self, id: String) -> Task<Message> {
+        if self.begin().is_none() {
+            return Task::none();
+        }
+        Task::perform(verify_account(id.clone()), move |result| {
             Message::AccountVerified { id, result }
         })
     }
@@ -714,21 +1137,7 @@ impl SettingsPage {
         let Some(probe) = self.llm_input() else {
             return Task::none();
         };
-        let label = self.llm_label.trim();
-        let input = LlmConfigInput {
-            label: if label.is_empty() {
-                probe.model.clone()
-            } else {
-                label.to_owned()
-            },
-            protocol: probe.protocol,
-            base_url: probe.base_url,
-            model: probe.model,
-            api_key: probe.api_key,
-            temperature: None,
-            max_tokens: None,
-            is_default: Some(true),
-        };
+        let input = llm_config_input(probe, self.llm_label.trim(), self.llm_configs.is_empty());
         let Some(client) = self.begin() else {
             return Task::none();
         };
@@ -783,7 +1192,7 @@ impl SettingsPage {
             ));
             return None;
         }
-        let key = self.llm_api_key.trim();
+        let key = self.llm_api_key.as_str().trim();
 
         Some(LlmTestInput {
             protocol: self.llm_protocol,
@@ -932,56 +1341,397 @@ impl SettingsPage {
             list = list.push(self.account_row(account));
         }
 
+        let form = if self.editing.is_some() {
+            self.edit_form()
+        } else {
+            self.create_account_form()
+        };
+
         column![
             text(Section::Accounts.hint())
                 .size(12)
                 .color(theme::TOKENS.text_muted),
             list,
             divider(),
-            text("添加账号").size(14).color(theme::TOKENS.text),
-            field(
-                "收信协议",
-                pick_list(
-                    PROVIDER_CHOICES,
-                    Some(ProviderChoice(self.account_provider)),
-                    Message::AccountProviderSelected,
-                )
-                .padding([9, 12])
-                .width(Length::Fill)
-                .into(),
-            ),
-            field(
-                "邮箱地址（必填）",
-                text_input("you@example.com", &self.account_email)
-                    .padding([9, 12])
-                    .width(Length::Fill)
-                    .on_input(Message::AccountEmailChanged)
-                    .into(),
-            ),
-            field(
-                "显示标签（可选）",
-                text_input("默认使用邮箱地址", &self.account_label)
-                    .padding([9, 12])
-                    .width(Length::Fill)
-                    .on_input(Message::AccountLabelChanged)
-                    .into(),
-            ),
-            field(
-                "密码 / 应用专用密码（必填，只写）",
-                text_input("只加密保存，不会回显", &self.account_secret)
-                    .secure(true)
-                    .padding([9, 12])
-                    .width(Length::Fill)
-                    .on_input(Message::AccountSecretChanged)
-                    .into(),
-            ),
-            row![primary(
-                "创建账号",
-                (!self.busy).then_some(Message::AccountSubmitted)
-            )],
+            form,
         ]
         .spacing(10)
         .into()
+    }
+
+    fn create_account_form(&self) -> Element<'_, Message> {
+        let mut form = column![].spacing(10).width(Length::Fill);
+        form = form.push(text("添加账号").size(14).color(theme::TOKENS.text));
+        form = form.push(field(
+            "收信协议",
+            pick_list(
+                PROVIDER_CHOICES,
+                Some(ProviderChoice(self.account_provider)),
+                Message::AccountProviderSelected,
+            )
+            .padding([9, 12])
+            .width(Length::Fill)
+            .into(),
+        ));
+        form = form.push(field(
+            "邮箱地址（必填）",
+            text_input("you@example.com", &self.account_email)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .on_input(Message::AccountEmailChanged)
+                .into(),
+        ));
+        form = form.push(field(
+            "显示标签（可选）",
+            text_input("默认使用邮箱地址", &self.account_label)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .on_input(Message::AccountLabelChanged)
+                .into(),
+        ));
+        form = form.push(self.create_connectivity_fields());
+        form = form.push(field(
+            "密码 / 应用专用密码（必填，只写）",
+            text_input("只加密保存，不会回显", self.account_secret.as_str())
+                .secure(true)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .on_input(|value| Message::AccountSecretChanged(SecretInput::new(value)))
+                .into(),
+        ));
+        form = form.push(
+            row![
+                ghost(
+                    "探测服务器",
+                    (!self.busy).then_some(Message::AccountDiscoverRequested)
+                ),
+                text("Autodiscover 识别 Exchange / Graph；IMAP/POP3 需手填主机。")
+                    .size(11)
+                    .color(theme::TOKENS.text_faint),
+            ]
+            .spacing(8)
+            .align_y(iced::Center),
+        );
+        if let Some(detail) = &self.account_discovery {
+            form = form.push(
+                text(detail.clone())
+                    .size(11)
+                    .color(theme::TOKENS.text_muted),
+            );
+        }
+        form = form.push(row![primary(
+            "创建账号",
+            (!self.busy).then_some(Message::AccountSubmitted)
+        )]);
+        form.into()
+    }
+
+    /// The provider-specific connection fields of the create form.
+    fn create_connectivity_fields(&self) -> Element<'_, Message> {
+        let mut fields = column![].spacing(10).width(Length::Fill);
+        match self.account_provider {
+            MailProvider::Imap | MailProvider::Pop3 => {
+                fields = fields.push(field(
+                    "收信服务器地址（必填）",
+                    text_input("imap.example.com", &self.account_host)
+                        .padding([9, 12])
+                        .width(Length::Fill)
+                        .on_input(Message::AccountHostChanged)
+                        .into(),
+                ));
+                fields = fields.push(field(
+                    "端口（必填）",
+                    text_input(
+                        default_port(self.account_provider, self.account_tls),
+                        &self.account_port,
+                    )
+                    .padding([9, 12])
+                    .width(Length::Fill)
+                    .on_input(Message::AccountPortChanged)
+                    .into(),
+                ));
+                fields = fields.push(
+                    checkbox(self.account_tls)
+                        .label("使用隐式 TLS（993 / 995）")
+                        .text_size(12)
+                        .on_toggle(Message::AccountTlsToggled),
+                );
+                fields = fields.push(field(
+                    "登录用户名（留空使用邮箱地址）",
+                    text_input("默认使用邮箱地址", &self.account_user)
+                        .padding([9, 12])
+                        .width(Length::Fill)
+                        .on_input(Message::AccountUserChanged)
+                        .into(),
+                ));
+            }
+            MailProvider::Graph => {
+                fields = fields.push(field(
+                    "Azure 应用 clientId（必填）",
+                    text_input(
+                        "00000000-0000-0000-0000-000000000000",
+                        &self.account_client_id,
+                    )
+                    .padding([9, 12])
+                    .width(Length::Fill)
+                    .on_input(Message::AccountClientIdChanged)
+                    .into(),
+                ));
+                fields = fields.push(field(
+                    "租户 tenant（留空为 common）",
+                    text_input(DEFAULT_GRAPH_TENANT, &self.account_tenant)
+                        .padding([9, 12])
+                        .width(Length::Fill)
+                        .on_input(Message::AccountTenantChanged)
+                        .into(),
+                ));
+            }
+            MailProvider::Ews => {
+                fields = fields.push(field(
+                    "EWS 地址（必填）",
+                    text_input(
+                        "https://mail.example.com/EWS/Exchange.asmx",
+                        &self.account_ews_url,
+                    )
+                    .padding([9, 12])
+                    .width(Length::Fill)
+                    .on_input(Message::AccountEwsUrlChanged)
+                    .into(),
+                ));
+                fields = fields.push(field(
+                    "认证方式",
+                    pick_list(
+                        AUTH_CHOICES,
+                        Some(AuthChoice(self.account_auth_mode)),
+                        Message::AccountAuthModeSelected,
+                    )
+                    .padding([9, 12])
+                    .width(Length::Fill)
+                    .into(),
+                ));
+                if self.account_auth_mode == MailAuthMode::Ntlm {
+                    fields = fields.push(field(
+                        "NTLM 域（可选）",
+                        text_input("CORP", &self.account_ews_domain)
+                            .padding([9, 12])
+                            .width(Length::Fill)
+                            .on_input(Message::AccountEwsDomainChanged)
+                            .into(),
+                    ));
+                }
+            }
+        }
+        fields.into()
+    }
+
+    /// The §4.2 edit form (label, connection replacement, send, secret rotation).
+    fn edit_form(&self) -> Element<'_, Message> {
+        let Some(form) = &self.editing else {
+            return column![].into();
+        };
+        let mut body = column![].spacing(10).width(Length::Fill);
+        body = body.push(text("编辑账号").size(14).color(theme::TOKENS.text));
+        body = body.push(
+            text(format!(
+                "{} · {}",
+                ProviderChoice(form.provider).label(),
+                form.id
+            ))
+            .size(11)
+            .color(theme::TOKENS.text_faint),
+        );
+        body = body.push(field(
+            "标签（必填）",
+            text_input("工作邮箱", &form.label)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .on_input(|value| Message::AccountEditChanged(EditField::Label, value))
+                .into(),
+        ));
+        body = body.push(
+            checkbox(form.replace_config)
+                .label("替换整份收信配置（PATCH 会覆盖 config，请完整填写）")
+                .text_size(12)
+                .on_toggle(Message::AccountEditReplaceConfig),
+        );
+        body = body.push(self.edit_connectivity_fields(form));
+        body = body.push(
+            text("发信设置（SMTP / EWS；留空保持已保存的值）")
+                .size(12)
+                .color(theme::TOKENS.text_muted),
+        );
+        body = body.push(field(
+            "SMTP 主机",
+            text_input("smtp.example.com", &form.smtp_host)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .on_input(|value| Message::AccountEditChanged(EditField::SmtpHost, value))
+                .into(),
+        ));
+        body = body.push(field(
+            "SMTP 端口",
+            text_input("465", &form.smtp_port)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .on_input(|value| Message::AccountEditChanged(EditField::SmtpPort, value))
+                .into(),
+        ));
+        body = body.push(
+            checkbox(form.smtp_secure)
+                .label("SMTP 隐式 TLS（465）")
+                .text_size(12)
+                .on_toggle(|value| {
+                    Message::AccountEditChanged(EditField::SmtpPort, value.to_string())
+                }),
+        );
+        body = body.push(field(
+            "SMTP 用户名",
+            text_input("默认使用邮箱地址", &form.smtp_user)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .on_input(|value| Message::AccountEditChanged(EditField::SmtpUser, value))
+                .into(),
+        ));
+        body = body.push(field(
+            "SMTP 密码（只写，留空保持已保存的值）",
+            text_input("不会回显", form.smtp_secret.as_str())
+                .secure(true)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .on_input(|value| Message::AccountEditSmtpSecretChanged(SecretInput::new(value)))
+                .into(),
+        ));
+        body = body.push(field(
+            "轮换收信密码（只写，留空保持已保存的值）",
+            text_input("不会回显", form.secret.as_str())
+                .secure(true)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .on_input(|value| Message::AccountEditSecretChanged(SecretInput::new(value)))
+                .into(),
+        ));
+        body = body.push(field(
+            "纯文本签名",
+            text_input("留空清除签名", &form.signature)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .on_input(|value| Message::AccountEditChanged(EditField::Signature, value))
+                .into(),
+        ));
+        body = body.push(field(
+            "发件显示名",
+            text_input("留空只显示地址", &form.display_name)
+                .padding([9, 12])
+                .width(Length::Fill)
+                .on_input(|value| Message::AccountEditChanged(EditField::DisplayName, value))
+                .into(),
+        ));
+        body = body.push(
+            row![
+                primary(
+                    "保存修改",
+                    (!self.busy).then_some(Message::AccountEditSubmitted)
+                ),
+                ghost("取消", Some(Message::AccountEditClosed)),
+                ghost(
+                    "自动发现",
+                    Some(Message::AccountAutodiscoverRequested(form.id.clone()))
+                ),
+            ]
+            .spacing(8),
+        );
+        body.into()
+    }
+
+    /// The provider-specific connection fields of the edit form.
+    fn edit_connectivity_fields(&self, form: &AccountEdit) -> Element<'_, Message> {
+        let mut fields = column![].spacing(10).width(Length::Fill);
+        match form.provider {
+            MailProvider::Imap | MailProvider::Pop3 => {
+                fields = fields.push(field(
+                    "收信服务器地址",
+                    text_input("imap.example.com", &form.host)
+                        .padding([9, 12])
+                        .width(Length::Fill)
+                        .on_input(|value| Message::AccountEditChanged(EditField::Host, value))
+                        .into(),
+                ));
+                fields = fields.push(field(
+                    "端口",
+                    text_input("993", &form.port)
+                        .padding([9, 12])
+                        .width(Length::Fill)
+                        .on_input(|value| Message::AccountEditChanged(EditField::Port, value))
+                        .into(),
+                ));
+                fields = fields.push(
+                    checkbox(form.tls)
+                        .label("使用隐式 TLS")
+                        .text_size(12)
+                        .on_toggle(Message::AccountEditTlsToggled),
+                );
+                fields = fields.push(field(
+                    "登录用户名",
+                    text_input("留空使用邮箱地址", &form.user)
+                        .padding([9, 12])
+                        .width(Length::Fill)
+                        .on_input(|value| Message::AccountEditChanged(EditField::User, value))
+                        .into(),
+                ));
+            }
+            MailProvider::Graph => {
+                fields = fields.push(field(
+                    "Azure 应用 clientId",
+                    text_input("00000000-0000-0000-0000-000000000000", &form.client_id)
+                        .padding([9, 12])
+                        .width(Length::Fill)
+                        .on_input(|value| Message::AccountEditChanged(EditField::ClientId, value))
+                        .into(),
+                ));
+                fields = fields.push(field(
+                    "租户 tenant（留空为 common）",
+                    text_input(DEFAULT_GRAPH_TENANT, &form.tenant)
+                        .padding([9, 12])
+                        .width(Length::Fill)
+                        .on_input(|value| Message::AccountEditChanged(EditField::Tenant, value))
+                        .into(),
+                ));
+            }
+            MailProvider::Ews => {
+                fields = fields.push(field(
+                    "EWS 地址",
+                    text_input("https://mail.example.com/EWS/Exchange.asmx", &form.ews_url)
+                        .padding([9, 12])
+                        .width(Length::Fill)
+                        .on_input(|value| Message::AccountEditChanged(EditField::EwsUrl, value))
+                        .into(),
+                ));
+                fields = fields.push(field(
+                    "认证方式",
+                    pick_list(
+                        AUTH_CHOICES,
+                        Some(AuthChoice(form.auth_mode)),
+                        Message::AccountEditAuthSelected,
+                    )
+                    .padding([9, 12])
+                    .width(Length::Fill)
+                    .into(),
+                ));
+                if form.auth_mode == MailAuthMode::Ntlm {
+                    fields = fields.push(field(
+                        "NTLM 域",
+                        text_input("CORP", &form.ews_domain)
+                            .padding([9, 12])
+                            .width(Length::Fill)
+                            .on_input(|value| {
+                                Message::AccountEditChanged(EditField::EwsDomain, value)
+                            })
+                            .into(),
+                    ));
+                }
+            }
+        }
+        fields.into()
     }
 
     fn account_row(&self, account: &AccountView) -> Element<'_, Message> {
@@ -992,6 +1742,8 @@ impl SettingsPage {
         };
         let verify_message = Message::AccountVerifyRequested(account.id.clone());
         let delete_message = Message::AccountDeleteRequested(account.id.clone());
+        let edit_message = Message::AccountEditRequested(account.clone());
+        let discover_message = Message::AccountAutodiscoverRequested(account.id.clone());
         let state = if account.enabled {
             "同步中"
         } else {
@@ -1040,11 +1792,13 @@ impl SettingsPage {
                 .size(11)
                 .color(theme::TOKENS.text_faint),
                 row![
-                    ghost(toggle_label, Some(toggle_message)),
+                    ghost("编辑", Some(edit_message)),
                     ghost("验证", Some(verify_message)),
+                    ghost("自动发现", Some(discover_message)),
+                    ghost(toggle_label, Some(toggle_message)),
                     ghost("删除", Some(delete_message)),
                 ]
-                .spacing(8),
+                .spacing(6),
             ]
             .spacing(6),
         )
@@ -1111,11 +1865,11 @@ impl SettingsPage {
             ),
             field(
                 "API Key（只写，可留空沿用已保存的密钥）",
-                text_input("sk-…", &self.llm_api_key)
+                text_input("sk-…", self.llm_api_key.as_str())
                     .secure(true)
                     .padding([9, 12])
                     .width(Length::Fill)
-                    .on_input(Message::LlmApiKeyChanged)
+                    .on_input(|value| Message::LlmApiKeyChanged(SecretInput::new(value)))
                     .into(),
             ),
             row![
@@ -1310,6 +2064,155 @@ fn llm_facts(config: &LlmConfigView) -> &'static str {
     }
 }
 
+/// `Some(value)` when the trimmed field carries content.
+fn non_empty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Builds the one `PATCH /api/accounts/:id` body for the edit form.
+///
+/// `config` is sent only when the user explicitly asked to replace the whole
+/// inbound map (the read model does not return it, so a silent partial replace
+/// would wipe the host); `send` is always sent because its absent fields keep
+/// the stored value; `secret` is sent only when the user typed a new one.
+fn edit_input(form: &AccountEdit) -> Result<UpdateAccountInput, &'static str> {
+    if form.label.trim().is_empty() {
+        return Err("账号标签不能为空。");
+    }
+    let config = if form.replace_config {
+        Some(form.config_map()?)
+    } else {
+        None
+    };
+    let smtp_port = if form.smtp_port.trim().is_empty() {
+        None
+    } else {
+        Some(parse_port(&form.smtp_port, "465")?)
+    };
+    let signature = form.signature.trim();
+    let display_name = form.display_name.trim();
+    let send = AccountSendInput {
+        smtp_host: non_empty(&form.smtp_host),
+        smtp_port,
+        smtp_secure: Some(form.smtp_secure),
+        smtp_user: non_empty(&form.smtp_user),
+        smtp_password: (!form.smtp_secret.is_empty()).then(|| form.smtp_secret.as_str().to_owned()),
+        ews_url: None,
+        auth_mode: None,
+        signature: Some(if signature.is_empty() {
+            None
+        } else {
+            Some(signature.to_owned())
+        }),
+        display_name: Some(if display_name.is_empty() {
+            None
+        } else {
+            Some(display_name.to_owned())
+        }),
+    };
+    Ok(UpdateAccountInput {
+        label: Some(form.label.trim().to_owned()),
+        enabled: None,
+        config,
+        send: Some(send),
+        secret: (!form.secret.is_empty()).then(|| form.secret.as_str().to_owned()),
+    })
+}
+
+/// The `POST /api/llm/configs` body; only a genuinely empty store makes the
+/// new provider the default (§4.4, so adding one never hijacks the routing).
+fn llm_config_input(probe: LlmTestInput, label: &str, store_empty: bool) -> LlmConfigInput {
+    LlmConfigInput {
+        label: if label.is_empty() {
+            probe.model.clone()
+        } else {
+            label.to_owned()
+        },
+        protocol: probe.protocol,
+        base_url: probe.base_url,
+        model: probe.model,
+        api_key: probe.api_key,
+        temperature: None,
+        max_tokens: None,
+        is_default: Some(store_empty),
+    }
+}
+
+/// The provider-specific connection inputs of the create and edit forms.
+struct ConnectionFields<'a> {
+    provider: MailProvider,
+    host: &'a str,
+    port: &'a str,
+    tls: bool,
+    user: &'a str,
+    client_id: &'a str,
+    tenant: &'a str,
+    ews_url: &'a str,
+    auth_mode: MailAuthMode,
+    ews_domain: &'a str,
+}
+
+/// Builds the non-secret connection map from the provider-specific fields.
+///
+/// Keys are the frozen spellings the store and the adapters read: `host`,
+/// `port`, `tls`, `user` (IMAP/POP3), `clientId`, `tenant` (Graph) and
+/// `ewsUrl`, `authMode`, `ewsDomain` (EWS). Ports stay strings because
+/// `CreateAccountInput.config` is a string map (§4.1).
+fn connection_config(
+    fields: &ConnectionFields<'_>,
+) -> Result<std::collections::BTreeMap<String, String>, &'static str> {
+    let mut config = std::collections::BTreeMap::new();
+    match fields.provider {
+        MailProvider::Imap | MailProvider::Pop3 => {
+            let host = fields.host.trim();
+            if host.is_empty() {
+                return Err("请填写收信服务器地址（host）。");
+            }
+            let port = parse_port(fields.port, default_port(fields.provider, true))?;
+            config.insert("host".to_owned(), host.to_owned());
+            config.insert("port".to_owned(), port.to_string());
+            config.insert("tls".to_owned(), fields.tls.to_string());
+            let user = fields.user.trim();
+            if !user.is_empty() {
+                config.insert("user".to_owned(), user.to_owned());
+            }
+        }
+        MailProvider::Graph => {
+            let client_id = fields.client_id.trim();
+            if client_id.is_empty() {
+                return Err("Graph 账号必须填写 Azure 应用 clientId。");
+            }
+            config.insert("clientId".to_owned(), client_id.to_owned());
+            let tenant = fields.tenant.trim();
+            config.insert(
+                "tenant".to_owned(),
+                if tenant.is_empty() {
+                    DEFAULT_GRAPH_TENANT.to_owned()
+                } else {
+                    tenant.to_owned()
+                },
+            );
+        }
+        MailProvider::Ews => {
+            let url = fields.ews_url.trim();
+            if url.is_empty() {
+                return Err("EWS 账号必须填写 EWS 地址（ewsUrl）。");
+            }
+            config.insert("ewsUrl".to_owned(), url.to_owned());
+            config.insert(
+                "authMode".to_owned(),
+                auth_mode_wire(fields.auth_mode).to_owned(),
+            );
+            let domain = fields.ews_domain.trim();
+            if fields.auth_mode == MailAuthMode::Ntlm && !domain.is_empty() {
+                config.insert("ewsDomain".to_owned(), domain.to_owned());
+            }
+        }
+    }
+    Ok(config)
+}
+
 /// Splits a comma-separated human list, trimming and dropping blanks.
 fn split_list(raw: &str) -> Vec<String> {
     raw.split([',', '，'])
@@ -1408,14 +2311,76 @@ async fn patch_account(
         .map_err(|error| error.to_string())
 }
 
-/// Probes the stored credentials; the route takes no body, so an empty object
-/// keeps the shared typed-POST path.
-async fn verify_account(client: ApiClient, id: String) -> Result<VerifyAccountResponse, String> {
+/// Probes the stored credentials.
+///
+/// The 400 body of this route is deliberately NOT the frozen error envelope
+/// (API contract §1.4.1): it is the bare `{ok:false, detail}`. The shared typed
+/// client classifies only envelopes, so it would replace the readable reason
+/// with 「服务端错误响应不符合契约」. This one call therefore reads the body
+/// itself and parses `{ok, detail}` on any status.
+async fn verify_account(id: String) -> Result<VerifyAccountResponse, String> {
+    let config = crate::net::resolve().map_err(|error| error.to_string())?;
+    let token = config
+        .token()
+        .ok_or_else(|| "缺少本地 API 访问令牌".to_owned())?;
+    let url = format!("{}{}", config.base_url(), account_path(&id, "/verify"));
+    let response = reqwest::Client::builder()
+        .connect_timeout(crate::net::CONNECT_TIMEOUT)
+        .build()
+        .map_err(|error| crate::net::redact(&error.to_string()))?
+        .post(url)
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", token.expose()),
+        )
+        .timeout(crate::net::REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| crate::net::redact(&error.to_string()))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|error| crate::net::redact(&error.to_string()))?;
+    serde_json::from_str::<VerifyAccountResponse>(&body)
+        .map_err(|_| format!("验证接口返回了无法解析的响应（HTTP {}）。", status.as_u16()))
+}
+
+/// Probes Autodiscover for an address before the account exists (§4.1).
+async fn discover_account(
+    client: ApiClient,
+    input: DiscoverAccountInput,
+) -> Result<Box<DiscoverAccountResponse>, String> {
     client
-        .post_json::<_, VerifyAccountResponse>(
-            &account_path(&id, "/verify"),
+        .post_json::<_, DiscoverAccountResponse>("/api/accounts/discover", &input)
+        .await
+        .map(Box::new)
+        .map_err(|error| error.to_string())
+}
+
+/// Re-probes an existing account; the route takes no body.
+async fn autodiscover_account(
+    client: ApiClient,
+    id: String,
+) -> Result<Box<AutodiscoverResponse>, String> {
+    client
+        .post_json::<_, AutodiscoverResponse>(
+            &account_path(&id, "/autodiscover"),
             &serde_json::json!({}),
         )
+        .await
+        .map(Box::new)
+        .map_err(|error| error.to_string())
+}
+
+/// Applies the §4.2 edit form.
+async fn edit_account(
+    client: ApiClient,
+    id: String,
+    input: UpdateAccountInput,
+) -> Result<AccountEnvelope, String> {
+    client
+        .patch_json::<_, AccountEnvelope>(&account_path(&id, ""), &input)
         .await
         .map_err(|error| error.to_string())
 }
@@ -1545,7 +2510,7 @@ mod tests {
     fn a_successful_account_save_clears_the_write_only_field_and_appends_the_row() {
         let mut page = page();
         page.account_email = "new@example.com".to_owned();
-        page.account_secret = "app-password".to_owned();
+        page.account_secret = SecretInput::new("app-password");
 
         let _ = page.update(Message::AccountSaved(Ok(AccountEnvelope {
             account: account("new", true),
@@ -1615,7 +2580,7 @@ mod tests {
     fn a_missing_client_is_reported_instead_of_doing_nothing() {
         let mut page = page();
         page.account_email = "new@example.com".to_owned();
-        page.account_secret = "app-password".to_owned();
+        page.account_secret = SecretInput::new("app-password");
 
         let _ = page.update(Message::AccountSubmitted);
 
@@ -1641,6 +2606,289 @@ mod tests {
         let decoded: ProfileEnvelope =
             serde_json::from_str(r#"{"profile":null}"#).expect("envelope");
         assert!(decoded.profile.is_none());
+    }
+
+    #[test]
+    fn an_imap_account_builds_host_port_tls_and_user() {
+        let config = connection_config(&ConnectionFields {
+            provider: MailProvider::Imap,
+            host: " imap.example.com ",
+            port: " 993 ",
+            tls: true,
+            user: " me@example.com ",
+            client_id: "",
+            tenant: "",
+            ews_url: "",
+            auth_mode: MailAuthMode::Password,
+            ews_domain: "",
+        })
+        .expect("imap config");
+
+        assert_eq!(
+            config.get("host").map(String::as_str),
+            Some("imap.example.com")
+        );
+        assert_eq!(config.get("port").map(String::as_str), Some("993"));
+        assert_eq!(config.get("tls").map(String::as_str), Some("true"));
+        assert_eq!(
+            config.get("user").map(String::as_str),
+            Some("me@example.com")
+        );
+    }
+
+    #[test]
+    fn a_pop3_account_falls_back_to_its_tls_port() {
+        let config = connection_config(&ConnectionFields {
+            provider: MailProvider::Pop3,
+            host: "pop.example.com",
+            port: "",
+            tls: true,
+            user: "",
+            client_id: "",
+            tenant: "",
+            ews_url: "",
+            auth_mode: MailAuthMode::Password,
+            ews_domain: "",
+        })
+        .expect("pop3 config");
+
+        assert_eq!(config.get("port").map(String::as_str), Some("995"));
+        assert!(!config.contains_key("user"));
+    }
+
+    #[test]
+    fn a_graph_account_requires_client_id_and_defaults_the_tenant() {
+        let missing = connection_config(&ConnectionFields {
+            provider: MailProvider::Graph,
+            host: "",
+            port: "",
+            tls: true,
+            user: "",
+            client_id: "  ",
+            tenant: "",
+            ews_url: "",
+            auth_mode: MailAuthMode::Password,
+            ews_domain: "",
+        });
+        assert!(missing.is_err());
+
+        let config = connection_config(&ConnectionFields {
+            provider: MailProvider::Graph,
+            host: "",
+            port: "",
+            tls: true,
+            user: "",
+            client_id: "app-id",
+            tenant: "",
+            ews_url: "",
+            auth_mode: MailAuthMode::Password,
+            ews_domain: "",
+        })
+        .expect("graph config");
+
+        assert_eq!(config.get("clientId").map(String::as_str), Some("app-id"));
+        assert_eq!(
+            config.get("tenant").map(String::as_str),
+            Some(DEFAULT_GRAPH_TENANT)
+        );
+    }
+
+    #[test]
+    fn an_ews_account_requires_the_endpoint_and_writes_auth_mode() {
+        let missing = connection_config(&ConnectionFields {
+            provider: MailProvider::Ews,
+            host: "",
+            port: "",
+            tls: true,
+            user: "",
+            client_id: "",
+            tenant: "",
+            ews_url: "",
+            auth_mode: MailAuthMode::Ntlm,
+            ews_domain: "CORP",
+        });
+        assert!(missing.is_err());
+
+        let config = connection_config(&ConnectionFields {
+            provider: MailProvider::Ews,
+            host: "",
+            port: "",
+            tls: true,
+            user: "",
+            client_id: "",
+            tenant: "",
+            ews_url: " https://mail.corp/EWS/Exchange.asmx ",
+            auth_mode: MailAuthMode::Ntlm,
+            ews_domain: " CORP ",
+        })
+        .expect("ews config");
+
+        assert_eq!(
+            config.get("ewsUrl").map(String::as_str),
+            Some("https://mail.corp/EWS/Exchange.asmx")
+        );
+        assert_eq!(config.get("authMode").map(String::as_str), Some("ntlm"));
+        assert_eq!(config.get("ewsDomain").map(String::as_str), Some("CORP"));
+    }
+
+    #[test]
+    fn the_edit_form_prefills_the_send_settings_and_signature() {
+        let mut row = account("e", true);
+        row.send = Some(AccountSendConfig {
+            smtp_host: Some("smtp.example.com".to_owned()),
+            smtp_port: Some(465),
+            smtp_secure: true,
+            smtp_user: Some("work@example.com".to_owned()),
+            ews_url: None,
+            auth_mode: MailAuthMode::Password,
+            signature: None,
+            display_name: None,
+        });
+        row.signature = Some("— 张三".to_owned());
+        row.display_name = Some("张三".to_owned());
+
+        let form = AccountEdit::from_account(&row);
+
+        assert_eq!(form.smtp_host, "smtp.example.com");
+        assert_eq!(form.smtp_port, "465");
+        assert_eq!(form.signature, "— 张三");
+        assert_eq!(form.display_name, "张三");
+        assert!(!form.replace_config);
+    }
+
+    #[test]
+    fn the_edit_patch_only_replaces_the_config_when_asked() {
+        let row = account("e", true);
+
+        let mut form = AccountEdit::from_account(&row);
+        form.label = " 工作邮箱 ".to_owned();
+        let patch = edit_input(&form).expect("label-only patch");
+        assert!(patch.config.is_none());
+        assert_eq!(patch.label.as_deref(), Some("工作邮箱"));
+        assert!(patch.secret.is_none());
+
+        form.provider = MailProvider::Ews;
+        form.ews_url = "https://mail.corp/EWS/Exchange.asmx".to_owned();
+        form.replace_config = true;
+        let patch = edit_input(&form).expect("config patch");
+        let config = patch.config.expect("config replaced");
+        assert_eq!(
+            config.get("ewsUrl").map(String::as_str),
+            Some("https://mail.corp/EWS/Exchange.asmx")
+        );
+    }
+
+    #[test]
+    fn the_edit_form_rotates_the_inbound_secret_only_when_typed() {
+        let mut form = AccountEdit::from_account(&account("e", true));
+        assert!(edit_input(&form).expect("patch").secret.is_none());
+
+        form.secret = SecretInput::new("new-password");
+        assert_eq!(
+            edit_input(&form).expect("patch").secret.as_deref(),
+            Some("new-password")
+        );
+    }
+
+    #[test]
+    fn discovery_prefills_the_create_form() {
+        let mut page = page();
+        page.account_email = "me@corp.example".to_owned();
+
+        let _ = page.update(Message::AccountDiscovered(Ok(Box::new(
+            DiscoverAccountResponse {
+                ok: true,
+                kind: mc_shared::api::AutodiscoverKind::ExchangeOnprem,
+                provider: Some(MailProvider::Ews),
+                config: [(
+                    "ewsUrl".to_owned(),
+                    "https://mail.corp/EWS/Exchange.asmx".to_owned(),
+                )]
+                .into(),
+                send: None,
+                detail: "发现本地 Exchange".to_owned(),
+            },
+        ))));
+
+        assert_eq!(page.account_provider, MailProvider::Ews);
+        assert_eq!(page.account_ews_url, "https://mail.corp/EWS/Exchange.asmx");
+        assert_eq!(page.notice().map(Notice::severity), Some(Severity::Success));
+    }
+
+    #[test]
+    fn autodiscovery_prefills_the_edit_form() {
+        let mut page = page();
+        page.accounts = vec![account("e", true)];
+        let _ = page.update(Message::AccountEditRequested(account("e", true)));
+
+        let _ = page.update(Message::AccountAutodiscovered {
+            id: "e".to_owned(),
+            result: Ok(Box::new(AutodiscoverResponse {
+                ok: true,
+                kind: mc_shared::api::AutodiscoverKind::ExchangeOnprem,
+                ews_url: Some("https://mail.corp/EWS/Exchange.asmx".to_owned()),
+                auth_mode: Some(MailAuthMode::Ntlm),
+                detail: "发现本地 Exchange".to_owned(),
+            })),
+        });
+
+        let form = page.editing.as_ref().expect("edit form open");
+        assert_eq!(form.ews_url, "https://mail.corp/EWS/Exchange.asmx");
+        assert!(form.replace_config);
+    }
+
+    #[test]
+    fn only_an_empty_store_claims_the_llm_default() {
+        let probe = LlmTestInput {
+            protocol: LlmProtocol::OpenaiCompatible,
+            base_url: "https://api.example.com/v1".to_owned(),
+            model: "m".to_owned(),
+            api_key: None,
+        };
+
+        assert_eq!(
+            llm_config_input(probe.clone(), "", true).is_default,
+            Some(true)
+        );
+        assert_eq!(llm_config_input(probe, "", false).is_default, Some(false));
+    }
+
+    #[test]
+    fn a_verify_failure_keeps_the_readable_reason() {
+        let mut page = page();
+        let _ = page.update(Message::AccountVerified {
+            id: "a".to_owned(),
+            result: Ok(VerifyAccountResponse {
+                ok: false,
+                detail: "无法登录：认证失败".to_owned(),
+            }),
+        });
+
+        let notice = page.notice().expect("notice");
+        assert_eq!(notice.severity(), Severity::Danger);
+        assert!(notice.text().contains("无法登录：认证失败"));
+    }
+
+    #[test]
+    fn an_offline_load_sets_a_notice() {
+        let mut page = page();
+        let _ = page.load();
+
+        assert!(page.loaded);
+        assert_eq!(page.notice().map(Notice::severity), Some(Severity::Danger));
+    }
+
+    #[test]
+    fn typed_secrets_are_masked_in_the_message_debug() {
+        let rendered = format!(
+            "{:?}",
+            Message::AccountEditSecretChanged(SecretInput::new("hunter2"))
+        );
+        assert!(!rendered.contains("hunter2"));
+        assert!(rendered.contains("***"));
+
+        let edit = Message::AccountEditChanged(EditField::Signature, "s".to_owned());
+        assert!(format!("{edit:?}").contains("Signature"));
     }
 
     #[test]

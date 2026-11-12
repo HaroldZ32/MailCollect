@@ -29,6 +29,12 @@
 //! a silent fall back to the server zone (the reference implementation throws
 //! there too); an absent timezone follows C3 and falls back to the system zone,
 //! which the caller can see in `TaskTime.timezone`.
+//!
+//! **Deliberate deviation from the reference:** a month/day without a year
+//! (`3月5日`, `March 5`) resolves to its next occurrence on or after the
+//! reference day, so a deadline cannot silently land in the past. `chrono-node`
+//! keeps the reference year instead; this is pinned by
+//! `month_day_without_a_year_is_the_next_occurrence`.
 
 use chrono::{
     DateTime, Datelike, LocalResult, NaiveDate, SecondsFormat, TimeDelta, TimeZone, Utc, Weekday,
@@ -88,11 +94,18 @@ pub fn resolve_task_time(input: ResolveTimeInput<'_>) -> Result<TaskTime, TimeRe
     };
     let today = reference.with_timezone(&zone).date_naive();
     let text = fold_phrase(raw_phrase);
-    let Some(spec) = parse_date(&text, today) else {
-        return Ok(blank);
-    };
     let clock = parse_clock(&text);
     let hint = clock_hint(&text);
+    // A clock without a date ("下午3点", "3pm", "中午") is anchored to the
+    // reference day: the mail's own Date header is the documented anchor.
+    let spec = match (parse_date(&text, today), clock) {
+        (Some(spec), _) => spec,
+        (None, Some(_)) => DateSpec {
+            start: today,
+            end: None,
+        },
+        (None, None) => return Ok(blank),
+    };
 
     if let Some(end_date) = spec.end {
         let (Some(start), Some(end)) = (
@@ -238,6 +251,24 @@ fn parse_range(text: &str, today: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
         let Some((left, right)) = text.split_once(separator) else {
             continue;
         };
+        let Some(start) = parse_single(left, today, None) else {
+            continue;
+        };
+        let Some(end) = parse_single(right, today, Some(start)) else {
+            continue;
+        };
+        if end >= start {
+            return Some((start, end));
+        }
+    }
+    // ASCII hyphen: scan every occurrence so the hyphens inside an ISO date
+    // (`2026-11-10`) are not mistaken for the separator; only a split whose
+    // two sides both parse as dates is accepted.
+    for (offset, _) in text
+        .char_indices()
+        .filter(|(_, character)| *character == '-')
+    {
+        let (left, right) = (&text[..offset], &text[offset + 1..]);
         let Some(start) = parse_single(left, today, None) else {
             continue;
         };
@@ -907,17 +938,47 @@ fn parse_bare_day(text: &str, today: NaiveDate, anchor: Option<NaiveDate>) -> Op
         let Some((day, _)) = digits_before(&chars, index, 2) else {
             continue;
         };
-        let base = anchor.unwrap_or(today);
-        let Some(this_month) = to_date(base.year(), base.month(), day) else {
+        if let Some(base) = anchor {
+            let Some(this_month) = to_date(base.year(), base.month(), day) else {
+                continue;
+            };
+            if this_month >= base {
+                return Some(this_month);
+            }
+            let next = add_months(base, 1)?;
+            return to_date(next.year(), next.month(), day);
+        }
+        if let Some(months) = month_prefix(text) {
+            // An explicit 下月/上月/本月 wins even when the day already passed.
+            let base = add_months(today, months)?;
+            return to_date(base.year(), base.month(), day);
+        }
+        let Some(this_month) = to_date(today.year(), today.month(), day) else {
             continue;
         };
-        if this_month >= base {
+        if this_month >= today {
             return Some(this_month);
         }
-        let next = add_months(base, 1)?;
+        let next = add_months(today, 1)?;
         return to_date(next.year(), next.month(), day);
     }
     None
+}
+
+/// The month shift a bare day carries (`下月5号` = next month's 5th). `None`
+/// means no prefix, which allows the day to roll to the next occurrence.
+fn month_prefix(text: &str) -> Option<i32> {
+    if text.contains("下下月") {
+        Some(2)
+    } else if text.contains("下个月") || text.contains("下月") {
+        Some(1)
+    } else if text.contains("上个月") || text.contains("上月") {
+        Some(-1)
+    } else if text.contains("本月") || text.contains("这个月") || text.contains("这月") {
+        Some(0)
+    } else {
+        None
+    }
 }
 
 /* ------------------------------- clock parsing ------------------------------ */
@@ -946,7 +1007,16 @@ fn parse_clock(text: &str) -> Option<(u32, u32)> {
         if !matches!(chars[index], '点' | '时') {
             continue;
         }
-        let Some((hour, start)) = digits_before(&chars, index, 2) else {
+        // `晚上 8 点`: the unit may be separated from its number by spaces.
+        let mut unit = index;
+        while unit > 0
+            && chars
+                .get(unit - 1)
+                .is_some_and(|character| character.is_whitespace())
+        {
+            unit -= 1;
+        }
+        let Some((hour, start)) = number_before_with_start(&chars, unit) else {
             continue;
         };
         let mut minute = 0;
@@ -954,6 +1024,15 @@ fn parse_clock(text: &str) -> Option<(u32, u32)> {
             minute = 30;
         } else if let Some((minutes, _)) = digits_at(&chars, index + 1, 2) {
             minute = minutes;
+        } else {
+            // 三点十分 / 三点二十五分: a Chinese numeral before 分.
+            let mut cursor = index + 1;
+            while cursor < chars.len() && is_chinese_digit(chars[cursor]) {
+                cursor += 1;
+            }
+            if cursor > index + 1 && chars.get(cursor).copied() == Some('分') {
+                minute = chinese_number(&chars[index + 1..cursor]).unwrap_or(0);
+            }
         }
         if hour >= 24 || minute >= 60 {
             continue;
@@ -969,6 +1048,15 @@ fn parse_clock(text: &str) -> Option<(u32, u32)> {
             continue;
         };
         return Some((hour, 0));
+    }
+    if text.contains("中午") && !text.contains("中午前") && !text.contains("午饭前") {
+        return Some((12, 0));
+    }
+    if text.contains("正午") {
+        return Some((12, 0));
+    }
+    if text.contains("午夜") || text.contains("半夜") {
+        return Some((0, 0));
     }
     let words = words(text);
     if words.contains(&"noon") || words.contains(&"midday") {
@@ -998,15 +1086,29 @@ fn am_pm(chars: &[char], mut index: usize, hour: u32) -> Option<u32> {
 }
 
 fn hour_with_prefix(chars: &[char], start: usize, hour: u32) -> u32 {
-    let prefix: String = chars[start.saturating_sub(2)..start].iter().collect();
-    if ["下午", "晚上", "傍晚", "夜里", "夜间", "晚间"]
-        .iter()
-        .any(|marker| prefix.contains(marker))
+    // The marker may be separated from the digits by whitespace (`下午 3点`).
+    let mut end = start;
+    while end > 0
+        && chars
+            .get(end - 1)
+            .is_some_and(|character| character.is_whitespace())
     {
+        end -= 1;
+    }
+    let begin = end.saturating_sub(2);
+    let prefix: String = chars[begin..end].iter().collect();
+    // `晚` covers 今晚/明晚/周五晚/晚上/傍晚/晚间; 下午/午后 are the afternoon.
+    if prefix.contains("下午") || prefix.contains("午后") || prefix.contains('晚') {
         return if hour < 12 { hour + 12 } else { hour };
     }
-    if prefix.contains("凌晨") && hour == 12 {
-        return 0;
+    if prefix.contains('夜') || prefix.contains("凌晨") {
+        // 夜/凌晨 straddle midnight: 夜里2点 is 02:00, 夜里8点 is 20:00.
+        return match hour {
+            12 => 0,
+            0..=5 => hour,
+            6..=11 => hour + 12,
+            _ => hour,
+        };
     }
     if prefix.contains("中午") && hour < 12 {
         return hour + 12;
@@ -1282,8 +1384,14 @@ fn digits_before(chars: &[char], index: usize, max_digits: usize) -> Option<(u32
 
 /// A count before a unit: ASCII digits or a Chinese numeral (一/两/十/二十三).
 fn number_before(chars: &[char], index: usize) -> Option<u32> {
-    if let Some((value, _)) = digits_before(chars, index, 4) {
-        return Some(value);
+    number_before_with_start(chars, index).map(|(value, _)| value)
+}
+
+/// Like [`number_before`], also returning where the number starts (needed to
+/// read the period marker in front of a Chinese clock hour).
+fn number_before_with_start(chars: &[char], index: usize) -> Option<(u32, usize)> {
+    if let Some((value, start)) = digits_before(chars, index, 4) {
+        return Some((value, start));
     }
     let mut start = index;
     while start > 0 && index - start < 3 && is_chinese_digit(*chars.get(start - 1)?) {
@@ -1292,7 +1400,7 @@ fn number_before(chars: &[char], index: usize) -> Option<u32> {
     if start == index {
         return None;
     }
-    chinese_number(&chars[start..index])
+    chinese_number(&chars[start..index]).map(|value| (value, start))
 }
 
 fn is_chinese_digit(character: char) -> bool {
@@ -1686,7 +1794,8 @@ mod tests {
 
     #[test]
     fn month_day_without_a_year_is_the_next_occurrence() {
-        // 3月5日 is in the past relative to the reference, so it moves to 2027.
+        // Deliberate deviation from chrono-node (which keeps the reference
+        // year): 3月5日 is in the past, so the next occurrence is 2027.
         let time = deadline("3月5日");
         assert_eq!(time.due_at.as_deref(), Some("2027-03-05T15:59:59.999Z"));
     }
@@ -1726,6 +1835,99 @@ mod tests {
         assert_eq!(time.phrase.as_deref(), Some("周五"));
         assert_eq!(time.due_at, None);
         assert_eq!(time.confidence, 0.0);
+    }
+
+    #[test]
+    fn evening_markers_and_spaced_prefixes_resolve_to_pm() {
+        assert_eq!(
+            deadline("今晚8点").due_at.as_deref(),
+            Some("2026-11-04T12:00:00.000Z")
+        );
+        assert_eq!(
+            deadline("明晚8点").due_at.as_deref(),
+            Some("2026-11-05T12:00:00.000Z")
+        );
+        assert_eq!(
+            deadline("周五晚8点").due_at.as_deref(),
+            Some("2026-11-06T12:00:00.000Z")
+        );
+        assert_eq!(
+            deadline("下午 3点").due_at.as_deref(),
+            Some("2026-11-04T07:00:00.000Z")
+        );
+        assert_eq!(
+            deadline("晚上 8 点").due_at.as_deref(),
+            Some("2026-11-04T12:00:00.000Z")
+        );
+    }
+
+    #[test]
+    fn chinese_numeral_hours_and_minutes_resolve() {
+        assert_eq!(
+            deadline("下午三点").due_at.as_deref(),
+            Some("2026-11-04T07:00:00.000Z")
+        );
+        assert_eq!(
+            deadline("上午十点").due_at.as_deref(),
+            Some("2026-11-04T02:00:00.000Z")
+        );
+        assert_eq!(
+            deadline("晚上十一点").due_at.as_deref(),
+            Some("2026-11-04T15:00:00.000Z")
+        );
+        assert_eq!(
+            deadline("下午三点十分").due_at.as_deref(),
+            Some("2026-11-04T07:10:00.000Z")
+        );
+    }
+
+    #[test]
+    fn clock_only_phrases_anchor_to_the_reference_day() {
+        for (phrase, expected) in [
+            ("下午3点", "2026-11-04T07:00:00.000Z"),
+            ("3pm", "2026-11-04T07:00:00.000Z"),
+            ("中午", "2026-11-04T04:00:00.000Z"),
+        ] {
+            let time = deadline(phrase);
+            assert_eq!(time.due_at.as_deref(), Some(expected), "{phrase}");
+            assert_eq!(time.confidence, 0.9, "{phrase}");
+        }
+    }
+
+    #[test]
+    fn month_prefixes_apply_to_bare_days() {
+        assert_eq!(
+            deadline("下月5号").due_at.as_deref(),
+            Some("2026-12-05T15:59:59.999Z")
+        );
+        assert_eq!(
+            deadline("下个月15日").due_at.as_deref(),
+            Some("2026-12-15T15:59:59.999Z")
+        );
+        assert_eq!(
+            deadline("上月5号").due_at.as_deref(),
+            Some("2026-10-05T15:59:59.999Z")
+        );
+        assert_eq!(
+            deadline("本月5号").due_at.as_deref(),
+            Some("2026-11-05T15:59:59.999Z")
+        );
+    }
+
+    #[test]
+    fn ascii_hyphen_ranges_split_without_breaking_iso_dates() {
+        let time = resolve("11月10日-11月12日", TaskKind::Window, SHANGHAI, REFERENCE);
+        assert_eq!(
+            time.window_start.as_deref(),
+            Some("2026-11-09T16:00:00.000Z")
+        );
+        assert_eq!(time.window_end.as_deref(), Some("2026-11-12T15:59:59.999Z"));
+        assert_eq!(time.due_at, None);
+
+        let single = deadline("2026-11-10");
+        assert_eq!(single.due_at.as_deref(), Some("2026-11-10T15:59:59.999Z"));
+        assert_eq!(single.window_start, None);
+        assert_eq!(single.window_end, None);
     }
 
     #[test]

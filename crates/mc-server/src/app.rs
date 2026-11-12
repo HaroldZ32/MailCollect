@@ -76,11 +76,23 @@ pub(crate) mod test_support {
             token: Option<&str>,
             body: Option<&str>,
         ) -> TestResponse {
+            let authorization = token.map(|token| format!("Authorization: Bearer {token}"));
+            self.call_with_authorization(method, path, authorization.as_deref(), body)
+                .await
+        }
+
+        pub(crate) async fn call_with_authorization(
+            &self,
+            method: &str,
+            path: &str,
+            authorization: Option<&str>,
+            body: Option<&str>,
+        ) -> TestResponse {
             let mut stream = TcpStream::connect(&self.address).await.expect("connect");
             let body = body.unwrap_or("");
             let body_length = body.len();
-            let authorization = token
-                .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            let authorization = authorization
+                .map(|header| format!("{header}\r\n"))
                 .unwrap_or_default();
             let content_type = if body.is_empty() {
                 ""
@@ -218,6 +230,23 @@ mod tests {
             .await;
 
         assert_eq!(response.status, 401);
+    }
+
+    #[tokio::test]
+    async fn the_bearer_scheme_is_case_sensitive() {
+        let server = TestServer::start().await;
+
+        for (header, expected) in [
+            ("Authorization: Bearer test-token", 200),
+            ("Authorization: bearer test-token", 401),
+            ("Authorization: BASIC test-token", 401),
+            ("Authorization: Bearer", 401),
+        ] {
+            let response = server
+                .call_with_authorization("GET", "/api/profile", Some(header), None)
+                .await;
+            assert_eq!(response.status, expected, "{header}");
+        }
     }
 
     #[tokio::test]

@@ -2043,6 +2043,7 @@ dependencies = [
  "mail-parser",
  "mc-shared",
  "quick-xml 0.42.0",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",

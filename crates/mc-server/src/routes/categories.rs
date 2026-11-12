@@ -113,6 +113,7 @@ async fn create_category(
     super::rules::ensure_seed_rules(&state)?;
     let input = parse_create(body)?;
     let category = state.db.transaction(|tx| categories::create(tx, &input))?;
+    super::rules::schedule_full_recompute(&state);
     Ok((StatusCode::CREATED, Json(CategoryBody { category })))
 }
 
@@ -128,6 +129,7 @@ async fn update_category(
         .db
         .transaction(|tx| categories::update(tx, &id, &patch))?
         .ok_or_else(not_found)?;
+    super::rules::schedule_full_recompute(&state);
     Ok(Json(CategoryBody { category }))
 }
 
@@ -160,6 +162,7 @@ async fn delete_category(
     if !state.db.transaction(|tx| categories::delete(tx, &id))? {
         return Err(not_found());
     }
+    super::rules::schedule_full_recompute(&state);
     Ok(Json(OkBody { ok: true }))
 }
 

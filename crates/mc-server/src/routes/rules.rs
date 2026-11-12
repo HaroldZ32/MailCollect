@@ -26,12 +26,40 @@
 //! edit detection) still needs store support and is reported as a gap, not
 //! faked here.
 //!
-//! Not implemented here: the `/api/rules/recompute` endpoints and the
-//! "rule/category writes schedule a recompute" side effect. No recompute job
-//! service exists in this build yet; the gap is reported to the lead instead of
-//! shipping a route that pretends to have queued work.
+//! ## Recompute (§7.3, AC-M1-12)
+//!
+//! `POST /api/rules/recompute` accepts a [`RecomputeRequest`] body (empty body
+//! or `{}` = every stored message) and answers **202** `{ "jobId" }`;
+//! `GET /api/rules/recompute/{jobId}` returns the contract's
+//! [`RecomputeProgress`] body (`jobId`/`done`/`total`/`finished`, `done`
+//! monotonic, `finished:true` exactly once) and 404 for an unknown job. A
+//! successful rule/category create/update/delete/reorder schedules one
+//! background round; rounds are serialised, coalesced by a short debounce and
+//! re-armed by a write that lands during a run (the frozen "queue another
+//! round" rule), so the UI never has to call the endpoint just to stay
+//! consistent.
+//!
+//! The pass snapshots the enabled rules, categories, profile context and
+//! message ids once, then classifies each message with
+//! [`mc_rules::classify::classify_email`] — one semantic round per message with
+//! unique-expression dedupe, zero model calls for pure field/date rules — and
+//! persists the projection through the store's idempotent
+//! [`mc_store::repos::tags::replace_mail_categories`] seam (remove-then-add, so
+//! a re-run writes only the difference).
+//!
+//! SSE frames emitted: `recompute` (`RecomputeProgress`; start, every
+//! PROGRESS_EVERY messages and the final `finished:true`) and `classification`
+//! (`{emailId, accountId, categoryIds}`) after a message's projection commits.
+//!
+//! Semantic leaves degrade to `false` with a `semantic_unavailable` issue on
+//! each classification because no [`mc_rules::classify::SemanticEvaluator`] is
+//! wired in this build (the LLM port has no server-side installer yet); this is
+//! the same degradation path the frozen engine defines for a failed judgement,
+//! and it never aborts the pass.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -40,17 +68,25 @@ use axum::{Json, Router};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use mc_rules::classify::{self, ClassificationOptions};
+use mc_rules::date;
+use mc_rules::fields::FieldContext;
+use mc_rules::operators::OperatorContext;
 use mc_rules::parse;
+use mc_rules::projection::{EmailMetadataSnapshot, EmailStateSnapshot, project_rule_email};
 use mc_rules::seeds::{self, SeedIdentity};
 use mc_shared::api::{
-    CreateCategoryInput, CreateRuleInput, ReorderRulesInput, RuleListResponse, UpdateRuleInput,
+    CreateCategoryInput, CreateRuleInput, RecomputeProgress, RecomputeRequest, RecomputeResponse,
+    ReorderRulesInput, RuleListResponse, UpdateRuleInput,
 };
 use mc_shared::domain::{Rule, UNCATEGORIZED_ID, UNCATEGORIZED_NAME};
 use mc_shared::error::ApiErrorCode;
+use mc_shared::events::{ClassificationEventData, ServerEvent};
 use mc_shared::rules::RuleNode;
 use mc_store::change_log::{self, Op};
 use mc_store::db::StoreError;
-use mc_store::repos::{categories, profile, rules};
+use mc_store::repos::{categories, mail, profile, rules, tags};
+use uuid::Uuid;
 
 use crate::error::{ApiError, ApiJson};
 use crate::state::AppState;
@@ -60,6 +96,8 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/rules", get(list_rules).post(create_rule))
         .route("/api/rules/reorder", post(reorder_rules))
+        .route("/api/rules/recompute", post(start_recompute))
+        .route("/api/rules/recompute/{job_id}", get(recompute_status))
         .route("/api/rules/{id}", patch(update_rule).delete(delete_rule))
 }
 
@@ -224,6 +262,7 @@ async fn create_rule(
     ensure_seed_rules(&state)?;
     let input = parse_create(body)?;
     let rule = state.db.transaction(|tx| rules::create(tx, &input))?;
+    schedule_full_recompute(&state);
     Ok((StatusCode::CREATED, Json(RuleBody { rule })))
 }
 
@@ -238,6 +277,7 @@ async fn update_rule(
         .db
         .transaction(|tx| rules::update(tx, &id, &patch))?
         .ok_or_else(rule_not_found)?;
+    schedule_full_recompute(&state);
     Ok(Json(RuleBody { rule }))
 }
 
@@ -249,6 +289,7 @@ async fn delete_rule(
     if !state.db.transaction(|tx| rules::delete(tx, &id))? {
         return Err(rule_not_found());
     }
+    schedule_full_recompute(&state);
     Ok(Json(OkBody { ok: true }))
 }
 
@@ -258,7 +299,410 @@ async fn reorder_rules(
     ApiJson(body): ApiJson<ReorderRulesInput>,
 ) -> Result<Json<RulesBody>, ApiError> {
     let items = state.db.transaction(|tx| rules::reorder(tx, &body.ids))?;
+    schedule_full_recompute(&state);
     Ok(Json(RulesBody { items }))
+}
+
+/* -------------------------------- recompute --------------------------------- */
+
+/// Service slot holding the per-`AppState` recompute driver.
+const RECOMPUTE_DRIVER_SLOT: &str = "rules.recompute.driver";
+
+/// How many finished job records are kept for `GET .../recompute/{jobId}`.
+const MAX_TRACKED_JOBS: usize = 256;
+
+/// Progress SSE frames between the start and the final frame.
+const PROGRESS_EVERY: u32 = 25;
+
+/// Coalescing window: writes inside this window share one round.
+const RECOMPUTE_DEBOUNCE: Duration = Duration::from_millis(50);
+
+/// One queued job: its id (already returned to the API client when explicit)
+/// and the filter it runs with.
+struct RunRequest {
+    job_id: String,
+    filter: RecomputeFilter,
+}
+
+/// The message scope of one recompute run.
+#[derive(Debug, Clone, Default)]
+struct RecomputeFilter {
+    /// Restrict to one account.
+    account_id: Option<String>,
+    /// Restrict to these ids (`None` = every stored message).
+    email_ids: Option<Vec<String>>,
+}
+
+impl From<RecomputeRequest> for RecomputeFilter {
+    fn from(request: RecomputeRequest) -> Self {
+        Self {
+            account_id: request.account_id,
+            email_ids: request.email_ids,
+        }
+    }
+}
+
+/// Mutable scheduler state; one instance per [`AppState`].
+#[derive(Default)]
+struct DriverState {
+    queued: VecDeque<RunRequest>,
+    full_pending: bool,
+    worker_running: bool,
+}
+
+/// Serialises recompute runs and coalesces write bursts.
+#[derive(Default)]
+struct RecomputeDriver {
+    inner: Mutex<DriverState>,
+}
+
+/// The driver installed in `AppState.services` (created on first use).
+fn driver(state: &AppState) -> Arc<RecomputeDriver> {
+    if let Some(existing) = state
+        .services
+        .service::<RecomputeDriver>(RECOMPUTE_DRIVER_SLOT)
+    {
+        return existing;
+    }
+    let fresh = Arc::new(RecomputeDriver::default());
+    match state
+        .services
+        .install(RECOMPUTE_DRIVER_SLOT, Arc::clone(&fresh))
+    {
+        Some(previous) => previous.downcast::<RecomputeDriver>().unwrap_or(fresh),
+        None => fresh,
+    }
+}
+
+/// Schedules one full recompute after a successful rule or category write.
+///
+/// Repeated calls coalesce: a write that lands while a run is in flight arms
+/// one more round after it (the frozen "queue another round" rule), and a burst
+/// inside the debounce window becomes one round.
+pub(crate) fn schedule_full_recompute(state: &AppState) {
+    enqueue_recompute(state, None);
+}
+
+fn enqueue_recompute(state: &AppState, request: Option<RunRequest>) {
+    let driver = driver(state);
+    {
+        let mut inner = driver.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        match request {
+            Some(request) => inner.queued.push_back(request),
+            None => inner.full_pending = true,
+        }
+        if inner.worker_running {
+            return;
+        }
+        inner.worker_running = true;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let mut inner = driver.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.worker_running = false;
+        return;
+    };
+    let worker_state = state.clone();
+    handle.spawn(async move { worker_loop(worker_state, driver).await });
+}
+
+/// Drains the queue one job at a time; the flag is cleared only when nothing is
+/// pending, so a write during a run always gets another round.
+async fn worker_loop(state: AppState, driver: Arc<RecomputeDriver>) {
+    loop {
+        tokio::time::sleep(RECOMPUTE_DEBOUNCE).await;
+        let next = {
+            let mut inner = driver.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let next = inner.queued.pop_front().or_else(|| {
+                if inner.full_pending {
+                    inner.full_pending = false;
+                    Some(RunRequest {
+                        job_id: Uuid::new_v4().to_string(),
+                        filter: RecomputeFilter::default(),
+                    })
+                } else {
+                    None
+                }
+            });
+            if next.is_none() {
+                inner.worker_running = false;
+            }
+            next
+        };
+        let Some(request) = next else {
+            return;
+        };
+        register_job(&request.job_id);
+        run_recompute(&state, &request.job_id, &request.filter).await;
+    }
+}
+
+/// `POST /api/rules/recompute` — 202 with the job id; the run starts in the
+/// background and is serialised with every other recompute.
+async fn start_recompute(
+    State(state): State<AppState>,
+    body: String,
+) -> Result<(StatusCode, Json<RecomputeResponse>), ApiError> {
+    let request = parse_recompute_request(&body)?;
+    if let Some(account_id) = &request.account_id
+        && account_id.trim().is_empty()
+    {
+        return Err(invalid("accountId 不能为空"));
+    }
+    let filter = RecomputeFilter::from(request);
+    let job_id = Uuid::new_v4().to_string();
+    register_job(&job_id);
+    enqueue_recompute(
+        &state,
+        Some(RunRequest {
+            job_id: job_id.clone(),
+            filter,
+        }),
+    );
+    Ok((StatusCode::ACCEPTED, Json(RecomputeResponse { job_id })))
+}
+
+/// `GET /api/rules/recompute/:jobId` — the job's progress body, or 404.
+async fn recompute_status(
+    State(_state): State<AppState>,
+    Path(job_id): Path<String>,
+) -> Result<Json<RecomputeProgress>, ApiError> {
+    job_status(&job_id)
+        .map(Json)
+        .ok_or_else(|| ApiError::new(ApiErrorCode::NotFound, "重算作业不存在"))
+}
+
+/// Accepts `{}`, an empty body, or a `RecomputeRequest`; anything else is a 400.
+fn parse_recompute_request(body: &str) -> Result<RecomputeRequest, ApiError> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(RecomputeRequest::default());
+    }
+    serde_json::from_str(trimmed).map_err(|_| invalid("请求体不合法"))
+}
+
+/// Job registry: contract progress per id, oldest records pruned.
+#[derive(Default)]
+struct JobRegistry {
+    order: VecDeque<String>,
+    progress: HashMap<String, RecomputeProgress>,
+}
+
+static RECOMPUTE_JOBS: LazyLock<Mutex<JobRegistry>> =
+    LazyLock::new(|| Mutex::new(JobRegistry::default()));
+
+fn lock_jobs() -> MutexGuard<'static, JobRegistry> {
+    RECOMPUTE_JOBS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn register_job(job_id: &str) -> RecomputeProgress {
+    let mut registry = lock_jobs();
+    let progress = RecomputeProgress {
+        job_id: job_id.to_owned(),
+        done: 0,
+        total: 0,
+        finished: false,
+    };
+    if registry.order.len() >= MAX_TRACKED_JOBS
+        && let Some(oldest) = registry.order.pop_front()
+    {
+        registry.progress.remove(&oldest);
+    }
+    registry.order.push_back(job_id.to_owned());
+    registry
+        .progress
+        .insert(job_id.to_owned(), progress.clone());
+    progress
+}
+
+fn update_job(
+    job_id: &str,
+    update: impl FnOnce(&mut RecomputeProgress),
+) -> Option<RecomputeProgress> {
+    let mut registry = lock_jobs();
+    let progress = registry.progress.get_mut(job_id)?;
+    update(progress);
+    Some(progress.clone())
+}
+
+fn set_total(job_id: &str, total: u32) -> Option<RecomputeProgress> {
+    update_job(job_id, |progress| progress.total = total)
+}
+
+fn advance_job(job_id: &str, done: u32) -> Option<RecomputeProgress> {
+    update_job(job_id, |progress| progress.done = done)
+}
+
+fn finish_job(job_id: &str) -> Option<RecomputeProgress> {
+    update_job(job_id, |progress| {
+        progress.finished = true;
+        progress.total = progress.total.max(progress.done);
+    })
+}
+
+fn job_status(job_id: &str) -> Option<RecomputeProgress> {
+    lock_jobs().progress.get(job_id).cloned()
+}
+
+fn publish_recompute(state: &AppState, progress: &RecomputeProgress) {
+    state
+        .events
+        .publish(ServerEvent::Recompute(progress.clone()));
+}
+
+/// Runs one recompute pass to completion, reporting progress through the job
+/// registry and the `recompute`/`classification` SSE frames.
+///
+/// A message deleted between the snapshot and its turn is counted as done; a
+/// per-message store failure is logged and never aborts the rest of the pass.
+async fn run_recompute(state: &AppState, job_id: &str, filter: &RecomputeFilter) {
+    let snapshot = state.db.read(|conn| {
+        let enabled_rules = rules::list_enabled(conn)?;
+        let stored_categories = categories::list(conn)?;
+        let stored_profile = profile::get(conn)?;
+        let message_ids = if let Some(ids) = &filter.email_ids {
+            let mut unique = Vec::new();
+            let mut seen = BTreeSet::new();
+            for id in ids {
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if let Some(stored) = mail::get(conn, id)?
+                    && filter
+                        .account_id
+                        .as_deref()
+                        .is_none_or(|account| stored.account_id == account)
+                {
+                    unique.push(id.clone());
+                }
+            }
+            unique
+        } else {
+            let mut collected = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let page = mail::list(
+                    conn,
+                    &mail::MessageFilter {
+                        account_id: filter.account_id.clone(),
+                        limit: Some(mail::MAX_PAGE_LIMIT),
+                        cursor: cursor.clone(),
+                        ..mail::MessageFilter::default()
+                    },
+                )?;
+                collected.extend(page.items.iter().map(|item| item.id.clone()));
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            collected
+        };
+        Ok((
+            enabled_rules,
+            stored_categories,
+            stored_profile,
+            message_ids,
+        ))
+    });
+
+    let (enabled_rules, stored_categories, stored_profile, message_ids) = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::error!(job_id, error = %error, "recompute snapshot failed");
+            if let Some(progress) = finish_job(job_id) {
+                publish_recompute(state, &progress);
+            }
+            return;
+        }
+    };
+
+    let total = u32::try_from(message_ids.len()).unwrap_or(u32::MAX);
+    if let Some(progress) = set_total(job_id, total) {
+        publish_recompute(state, &progress);
+    }
+
+    let addresses = stored_profile
+        .as_ref()
+        .map(|profile| profile.emails.clone())
+        .unwrap_or_default();
+    let timezone = date::resolve_timezone(
+        stored_profile
+            .as_ref()
+            .map(|profile| profile.timezone.as_str()),
+    );
+    let context = OperatorContext::new(
+        FieldContext::new(addresses),
+        date::DateContext::from_now(timezone.timezone),
+    );
+    let options = ClassificationOptions {
+        context: &context,
+        semantic: None,
+    };
+
+    let mut done = 0_u32;
+    for email_id in &message_ids {
+        let detail = state.db.read(|conn| mail::detail(conn, email_id));
+        let Ok(Some(detail)) = detail else {
+            done = done.saturating_add(1);
+            continue;
+        };
+        let raw = detail.message.to_raw_email();
+        let account_id = detail.message.account_id.clone();
+        let state_snapshot = EmailStateSnapshot {
+            folder: detail.folder.clone(),
+            is_read: Some(detail.message.is_read),
+        };
+        let metadata = EmailMetadataSnapshot {
+            received_at: detail.message.received_at.clone(),
+            attachments: Some(detail.attachments),
+        };
+        let rule_email = project_rule_email(&raw, Some(&state_snapshot), Some(&metadata));
+        let result = classify::classify_email(
+            email_id,
+            &rule_email,
+            &enabled_rules,
+            &stored_categories,
+            &options,
+        )
+        .await;
+        let hits: Vec<tags::CategoryHit> = result
+            .tags
+            .iter()
+            .map(|tag| tags::CategoryHit {
+                category_id: tag.category_id.clone(),
+                rule_id: Some(tag.rule_id.clone()),
+            })
+            .collect();
+        match state
+            .db
+            .transaction(|tx| tags::replace_mail_categories(tx, email_id, &hits))
+        {
+            Ok(_) => {
+                state
+                    .events
+                    .publish(ServerEvent::Classification(ClassificationEventData {
+                        email_id: email_id.clone(),
+                        account_id,
+                        category_ids: result.category_ids.clone(),
+                    }));
+            }
+            Err(error) => {
+                tracing::warn!(job_id, email_id, error = %error, "recompute could not persist a classification");
+            }
+        }
+        done = done.saturating_add(1);
+        if let Some(progress) = advance_job(job_id, done)
+            && (done.is_multiple_of(PROGRESS_EVERY) || done == total)
+        {
+            publish_recompute(state, &progress);
+        }
+    }
+
+    if let Some(progress) = finish_job(job_id) {
+        publish_recompute(state, &progress);
+    }
 }
 
 /* ------------------------------- body parsing -------------------------------- */
@@ -398,9 +842,19 @@ fn validate_tree(value: &Value) -> Result<RuleNode, ApiError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
     use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use mc_store::db::Db;
+    use mc_store::repos::{mail, tags};
 
     use crate::app::test_support::{TEST_TOKEN, TestServer};
+    use crate::auth::ApiToken;
+    use crate::state::AppState;
 
     const PROFILE: &str =
         r#"{"displayName":"张三","aliases":["San Zhang"],"emails":["me@example.com"]}"#;
@@ -824,5 +1278,319 @@ mod tests {
             )
             .await;
         assert_eq!(response.status, 404);
+    }
+
+    /* ----------------------------- recompute (§7.3) ----------------------------- */
+
+    /// A server whose `AppState` the test can seed directly (the shared harness
+    /// keeps its state private, and recompute assertions need store reads).
+    struct StoreServer {
+        address: String,
+        state: AppState,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl StoreServer {
+        async fn start() -> Self {
+            let db = Db::open_in_memory().expect("in-memory store");
+            let state = AppState::new(
+                PathBuf::from("/tmp/mc-recompute-test"),
+                db,
+                ApiToken::new(TEST_TOKEN),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind ephemeral port");
+            let address = listener.local_addr().expect("listener address").to_string();
+            let router = crate::app::router(state.clone());
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            Self {
+                address,
+                state,
+                handle,
+            }
+        }
+
+        async fn call(&self, method: &str, path: &str, body: Option<&str>) -> (u16, Value) {
+            let mut stream = tokio::net::TcpStream::connect(&self.address)
+                .await
+                .expect("connect");
+            let body = body.unwrap_or("");
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+                 Authorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(request.as_bytes())
+                .await
+                .expect("write request");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.expect("read response");
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+            let status: u16 = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse().ok())
+                .expect("HTTP status line");
+            (status, serde_json::from_str(body).unwrap_or(Value::Null))
+        }
+    }
+
+    impl Drop for StoreServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn onboard_store(server: &StoreServer) {
+        let response = server.call("PUT", "/api/profile", Some(PROFILE)).await;
+        assert_eq!(response.0, 200, "profile saves");
+    }
+
+    async fn store_category(server: &StoreServer, name: &str) -> String {
+        let body = json!({"name": name, "enterTodo": true, "broadcast": false}).to_string();
+        let (status, value) = server.call("POST", "/api/categories", Some(&body)).await;
+        assert_eq!(status, 201, "category created");
+        value["category"]["id"]
+            .as_str()
+            .expect("category id")
+            .to_owned()
+    }
+
+    async fn store_rule(
+        server: &StoreServer,
+        name: &str,
+        category_id: &str,
+        needle: &str,
+    ) -> String {
+        let body = json!({
+            "name": name,
+            "categoryId": category_id,
+            "tree": {"kind": "field", "field": "subject", "op": "contains", "value": needle},
+        })
+        .to_string();
+        let (status, value) = server.call("POST", "/api/rules", Some(&body)).await;
+        assert_eq!(status, 201, "rule created");
+        value["rule"]["id"].as_str().expect("rule id").to_owned()
+    }
+
+    /// Seeds one account, one INBOX folder and one stored message; the account
+    /// and folder seed is idempotent so several messages share them.
+    fn seed_message(server: &StoreServer, id: &str, subject: &str) {
+        server
+            .state
+            .db
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO accounts
+                         (id, provider, label, email, config_json, created_at, updated_at)
+                     VALUES ('acc-1', 'imap', 'work', 'me@example.com', '{}',
+                             '2026-11-12T00:00:00.000Z', '2026-11-12T00:00:00.000Z')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO folders
+                         (id, account_id, path, name, role, created_at, updated_at)
+                     VALUES ('fld-inbox', 'acc-1', 'INBOX', 'INBOX', 'inbox',
+                             '2026-11-12T00:00:00.000Z', '2026-11-12T00:00:00.000Z')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("seed account and folder");
+
+        let message = mail::NewMessage {
+            id: id.to_owned(),
+            account_id: "acc-1".to_owned(),
+            folder_id: Some("fld-inbox".to_owned()),
+            thread_id: None,
+            remote_key: mail::imap_remote_key("INBOX", 7, 1),
+            uid: Some("1".to_owned()),
+            uid_validity: Some(7),
+            pop3_uidl: None,
+            provider_ref: None,
+            message_id: format!("<{id}@example.com>"),
+            in_reply_to: None,
+            references: Vec::new(),
+            from_name: Some("Alice".to_owned()),
+            from_email: "alice@example.com".to_owned(),
+            to: vec!["me@example.com".to_owned()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            reply_to: Vec::new(),
+            subject: subject.to_owned(),
+            snippet: None,
+            body_text: "请查收".to_owned(),
+            body_html: None,
+            keywords: Vec::new(),
+            has_attachments: false,
+            is_read: false,
+            is_starred: false,
+            is_junk: false,
+            is_draft: false,
+            is_answered: false,
+            is_forwarded: false,
+            size_bytes: Some(42),
+            headers: BTreeMap::new(),
+            sent_at: "2026-11-12T09:00:00Z".to_owned(),
+            received_at: None,
+        };
+        server
+            .state
+            .db
+            .transaction(|tx| mail::upsert(tx, &message))
+            .expect("seed message");
+    }
+
+    fn classified_categories(server: &StoreServer, email_id: &str) -> Vec<String> {
+        server
+            .state
+            .db
+            .read(|conn| tags::mail_categories(conn, email_id))
+            .expect("read categories")
+            .into_iter()
+            .map(|row| row.category_id)
+            .collect()
+    }
+
+    async fn wait_for_job(server: &StoreServer, job_id: &str) -> Value {
+        for _ in 0..250 {
+            let (status, body) = server
+                .call("GET", &format!("/api/rules/recompute/{job_id}"), None)
+                .await;
+            assert_eq!(status, 200, "a registered job is readable");
+            if body["finished"] == true {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("recompute job {job_id} did not finish");
+    }
+
+    async fn wait_until(mut check: impl FnMut() -> bool) -> bool {
+        for _ in 0..250 {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn an_explicit_recompute_classifies_and_reports_progress() {
+        let server = StoreServer::start().await;
+        onboard_store(&server).await;
+        let category = store_category(&server, "工作").await;
+        store_rule(&server, "发票", &category, "发票").await;
+        seed_message(&server, "msg-1", "发票到了");
+
+        // Empty body = every stored message (frozen §7.3).
+        let (status, accepted) = server.call("POST", "/api/rules/recompute", None).await;
+        assert_eq!(status, 202, "accepted, running in the background");
+        let job_id = accepted["jobId"].as_str().expect("jobId").to_owned();
+
+        let progress = wait_for_job(&server, &job_id).await;
+        assert_eq!(progress["jobId"], job_id);
+        assert_eq!(progress["total"], 1);
+        assert_eq!(progress["done"], 1);
+        assert_eq!(progress["finished"], true);
+        assert_eq!(
+            classified_categories(&server, "msg-1"),
+            std::slice::from_ref(&category)
+        );
+
+        // Idempotent re-run: the same single projection, no duplicate rows.
+        let (status, accepted) = server
+            .call("POST", "/api/rules/recompute", Some("{}"))
+            .await;
+        assert_eq!(status, 202);
+        let again = wait_for_job(&server, accepted["jobId"].as_str().expect("jobId")).await;
+        assert_eq!(again["finished"], true);
+        assert_eq!(classified_categories(&server, "msg-1"), [category]);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_job_is_404() {
+        let server = StoreServer::start().await;
+        let (status, body) = server.call("GET", "/api/rules/recompute/nope", None).await;
+        assert_eq!(status, 404);
+        assert_eq!(body["error"]["code"], "not_found");
+    }
+
+    #[tokio::test]
+    async fn a_rule_write_schedules_a_background_recompute() {
+        let server = StoreServer::start().await;
+        onboard_store(&server).await;
+        let category = store_category(&server, "工作").await;
+        seed_message(&server, "msg-1", "发票到了");
+        assert!(classified_categories(&server, "msg-1").is_empty());
+
+        // Creating the rule must schedule the rebuild without any explicit call.
+        let rule_id = store_rule(&server, "发票", &category, "发票").await;
+        assert!(
+            wait_until(|| !classified_categories(&server, "msg-1").is_empty()).await,
+            "the write-triggered round tags the stored message"
+        );
+        assert_eq!(classified_categories(&server, "msg-1"), [category]);
+
+        // Deleting the rule must schedule another round that clears the tag.
+        let (status, _) = server
+            .call("DELETE", &format!("/api/rules/{rule_id}"), None)
+            .await;
+        assert_eq!(status, 200);
+        assert!(
+            wait_until(|| classified_categories(&server, "msg-1").is_empty()).await,
+            "the deleting write re-arms the rebuild"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_request_filters_to_the_named_messages() {
+        let server = StoreServer::start().await;
+        onboard_store(&server).await;
+        let category = store_category(&server, "工作").await;
+        store_rule(&server, "发票", &category, "发票").await;
+        // Let the write-triggered rounds from the setup settle, so this test
+        // observes only the explicit filtered job.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        seed_message(&server, "msg-1", "发票到了");
+        seed_message(&server, "msg-2", "发票到了");
+
+        let body = json!({"emailIds": ["msg-1"]}).to_string();
+        let (status, accepted) = server
+            .call("POST", "/api/rules/recompute", Some(&body))
+            .await;
+        assert_eq!(status, 202);
+        let progress = wait_for_job(&server, accepted["jobId"].as_str().expect("jobId")).await;
+        assert_eq!(progress["total"], 1, "only the named message is in scope");
+        assert_eq!(progress["done"], 1);
+        assert_eq!(classified_categories(&server, "msg-1"), [category]);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_recompute_body_is_400() {
+        let server = StoreServer::start().await;
+
+        let (status, body) = server
+            .call("POST", "/api/rules/recompute", Some("not json"))
+            .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["code"], "invalid_input");
+
+        let (status, _) = server
+            .call(
+                "POST",
+                "/api/rules/recompute",
+                Some(r#"{"emailIds":"nope"}"#),
+            )
+            .await;
+        assert_eq!(status, 400);
     }
 }

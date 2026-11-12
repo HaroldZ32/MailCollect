@@ -62,5 +62,5 @@ futures = "0.3.34"
 uuid = { version = "1.29.2", features = ["v4", "serde"] }
 
 # Desktop shell.
-iced = { version = "0.14.0", default-features = false, features = ["tiny-skia", "tokio", "x11", "wayland"] }
+iced = { version = "0.14.0", default-features = false, features = ["canvas", "tiny-skia", "tokio", "x11", "wayland"] }
 notify-rust = "4.19.0"

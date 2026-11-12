@@ -666,11 +666,11 @@ fn validate_create(input: &CreateAccountInput) -> Result<(), ApiError> {
     if let Some(send) = &input.send {
         validate_send(send)?;
     }
-    validate_provider_settings(
-        input.provider,
-        &effective_config(&input.config, input.send.as_ref()),
-    )?;
-    validate_identity_caps(input.send.as_ref())?;
+    let effective = effective_config(&input.config, input.send.as_ref());
+    validate_provider_settings(input.provider, &effective)?;
+    // The identity caps apply to the stored map: `config.signature` /
+    // `config.displayName` are a documented direct-fill path (API §4.2).
+    validate_identity_caps(&effective)?;
     Ok(())
 }
 
@@ -694,7 +694,16 @@ fn validate_update(existing: &Account, patch: &UpdateAccountInput) -> Result<(),
         merge_send_config(&mut config, send);
     }
     validate_provider_settings(existing.provider, &config)?;
-    validate_identity_caps(patch.send.as_ref())?;
+    // Only validate identity caps when this patch writes the identity fields,
+    // so an unrelated patch is not blocked by pre-existing stored data.
+    let writes_identity = patch.config.is_some()
+        || patch
+            .send
+            .as_ref()
+            .is_some_and(|send| send.signature.is_some() || send.display_name.is_some());
+    if writes_identity {
+        validate_identity_caps(&config)?;
+    }
     Ok(())
 }
 
@@ -756,7 +765,13 @@ fn validate_provider_settings(
     if let Some(url) = config.get("ewsUrl") {
         validate_ews_url(url)?;
     }
-    if config.contains_key("smtpUser") && !config.contains_key("smtpHost") {
+    let non_blank = |key: &str| {
+        config
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    if non_blank("smtpUser").is_some() && non_blank("smtpHost").is_none() {
         return Err(ApiError::new(
             ApiErrorCode::InvalidInput,
             "配置了 smtpUser 就必须配置 smtpHost",
@@ -800,24 +815,22 @@ fn validate_provider_settings(
     Ok(())
 }
 
-fn validate_identity_caps(send: Option<&AccountSendInput>) -> Result<(), ApiError> {
-    if let Some(send) = send {
-        if let Some(Some(signature)) = &send.signature
-            && signature.chars().count() > ACCOUNT_SIGNATURE_MAX_LENGTH
-        {
-            return Err(ApiError::new(
-                ApiErrorCode::InvalidInput,
-                format!("签名最长 {ACCOUNT_SIGNATURE_MAX_LENGTH} 个字符"),
-            ));
-        }
-        if let Some(Some(display_name)) = &send.display_name
-            && display_name.chars().count() > ACCOUNT_DISPLAY_NAME_MAX_LENGTH
-        {
-            return Err(ApiError::new(
-                ApiErrorCode::InvalidInput,
-                format!("显示名最长 {ACCOUNT_DISPLAY_NAME_MAX_LENGTH} 个字符"),
-            ));
-        }
+fn validate_identity_caps(config: &BTreeMap<String, String>) -> Result<(), ApiError> {
+    if let Some(signature) = config.get("signature")
+        && signature.chars().count() > ACCOUNT_SIGNATURE_MAX_LENGTH
+    {
+        return Err(ApiError::new(
+            ApiErrorCode::InvalidInput,
+            format!("签名最长 {ACCOUNT_SIGNATURE_MAX_LENGTH} 个字符"),
+        ));
+    }
+    if let Some(display_name) = config.get("displayName")
+        && display_name.chars().count() > ACCOUNT_DISPLAY_NAME_MAX_LENGTH
+    {
+        return Err(ApiError::new(
+            ApiErrorCode::InvalidInput,
+            format!("显示名最长 {ACCOUNT_DISPLAY_NAME_MAX_LENGTH} 个字符"),
+        ));
     }
     Ok(())
 }
@@ -842,7 +855,7 @@ fn effective_config(
 
 fn merge_send_config(config: &mut BTreeMap<String, String>, send: &AccountSendInput) {
     if let Some(host) = &send.smtp_host {
-        config.insert("smtpHost".to_owned(), host.clone());
+        merge_validation_field(config, "smtpHost", host);
     }
     if let Some(port) = send.smtp_port {
         config.insert("smtpPort".to_owned(), port.to_string());
@@ -854,10 +867,10 @@ fn merge_send_config(config: &mut BTreeMap<String, String>, send: &AccountSendIn
         );
     }
     if let Some(user) = &send.smtp_user {
-        config.insert("smtpUser".to_owned(), user.clone());
+        merge_validation_field(config, "smtpUser", user);
     }
     if let Some(url) = &send.ews_url {
-        config.insert("ewsUrl".to_owned(), url.clone());
+        merge_validation_field(config, "ewsUrl", url);
     }
     if let Some(auth_mode) = send.auth_mode {
         let spelling = match auth_mode {
@@ -885,6 +898,16 @@ fn merge_send_config(config: &mut BTreeMap<String, String>, send: &AccountSendIn
             config.remove("displayName");
         }
         None => {}
+    }
+}
+
+/// Mirrors the store's `set_field`: an empty send value clears the key, so a
+/// blank `smtpHost` cannot satisfy the cross-field check for `smtpUser`.
+fn merge_validation_field(config: &mut BTreeMap<String, String>, key: &str, value: &str) {
+    if value.trim().is_empty() {
+        config.remove(key);
+    } else {
+        config.insert(key.to_owned(), value.to_owned());
     }
 }
 
@@ -1252,6 +1275,130 @@ mod tests {
             .await;
         assert_eq!(response.status, 400, "{}", response.body);
         assert_eq!(response.json()["error"]["code"], json!("invalid_input"));
+    }
+
+    #[tokio::test]
+    async fn config_identity_caps_apply_on_create_and_update() {
+        let server = TestServer::start().await;
+
+        for (field, value) in [
+            ("signature", "x".repeat(ACCOUNT_SIGNATURE_MAX_LENGTH + 1)),
+            (
+                "displayName",
+                "名".repeat(ACCOUNT_DISPLAY_NAME_MAX_LENGTH + 1),
+            ),
+        ] {
+            let body = json!({
+                "provider": "imap",
+                "label": "工作",
+                "email": "user@example.com",
+                "config": { (field): value },
+                "secret": "pw"
+            });
+            assert_invalid_input(&server, body, "config identity cap on create").await;
+        }
+
+        let created = post(&server, &imap_body()).await;
+        assert_eq!(created.status, 201, "{}", created.body);
+        let id = created.json()["account"]["id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+
+        for (field, value) in [
+            ("signature", "x".repeat(ACCOUNT_SIGNATURE_MAX_LENGTH + 1)),
+            (
+                "displayName",
+                "名".repeat(ACCOUNT_DISPLAY_NAME_MAX_LENGTH + 1),
+            ),
+        ] {
+            let patch = json!({ "config": { (field): value } }).to_string();
+            let response = server
+                .call(
+                    "PATCH",
+                    &format!("/api/accounts/{id}"),
+                    Some(TEST_TOKEN),
+                    Some(&patch),
+                )
+                .await;
+            assert_eq!(
+                response.status, 400,
+                "config {field} on update: {}",
+                response.body
+            );
+            assert_eq!(response.json()["error"]["code"], json!("invalid_input"));
+        }
+
+        // At the documented limit the value is accepted and stored.
+        let patch = json!({
+            "config": {"signature": "x".repeat(ACCOUNT_SIGNATURE_MAX_LENGTH)}
+        })
+        .to_string();
+        let response = server
+            .call(
+                "PATCH",
+                &format!("/api/accounts/{id}"),
+                Some(TEST_TOKEN),
+                Some(&patch),
+            )
+            .await;
+        assert_eq!(response.status, 200, "{}", response.body);
+    }
+
+    #[tokio::test]
+    async fn blank_send_values_cannot_bypass_the_smtp_pair() {
+        let server = TestServer::start().await;
+
+        for host in ["", "   "] {
+            let body = json!({
+                "provider": "imap",
+                "label": "工作",
+                "email": "user@example.com",
+                "config": {},
+                "secret": "pw",
+                "send": {"smtpHost": host, "smtpUser": "user@example.com"}
+            });
+            assert_invalid_input(&server, body, "blank smtpHost with smtpUser").await;
+        }
+
+        let created = post(&server, &imap_body()).await;
+        assert_eq!(created.status, 201, "{}", created.body);
+        let id = created.json()["account"]["id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+        let patch = json!({"send": {"smtpHost": "", "smtpUser": "user@example.com"}}).to_string();
+        let response = server
+            .call(
+                "PATCH",
+                &format!("/api/accounts/{id}"),
+                Some(TEST_TOKEN),
+                Some(&patch),
+            )
+            .await;
+        assert_eq!(response.status, 400, "{}", response.body);
+        assert_eq!(response.json()["error"]["code"], json!("invalid_input"));
+    }
+
+    #[tokio::test]
+    async fn omitted_label_and_config_use_the_documented_defaults() {
+        let server = TestServer::start().await;
+        // §4.1: label defaults to the email, config defaults to {}.
+        let body = json!({
+            "provider": "imap",
+            "email": "user@example.com",
+            "secret": "pw"
+        });
+        let response = post(&server, &body).await;
+        assert_eq!(response.status, 201, "{}", response.body);
+        assert_eq!(
+            response.json()["account"]["label"],
+            json!("user@example.com")
+        );
+        assert_eq!(
+            response.json()["account"]["email"],
+            json!("user@example.com")
+        );
     }
 
     #[tokio::test]

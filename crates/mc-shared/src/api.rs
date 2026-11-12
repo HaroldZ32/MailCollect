@@ -188,11 +188,13 @@ pub struct UpdateSettingsInput {
 pub struct CreateAccountInput {
     /// Receive protocol.
     pub provider: MailProvider,
-    /// User-facing label.
+    /// User-facing label; omitted/blank falls back to `email` (API §4.1).
+    #[serde(default)]
     pub label: String,
     /// Mailbox address.
     pub email: String,
-    /// Non-secret settings: host, port, tls, mailbox, user.
+    /// Non-secret settings: host, port, tls, mailbox, user; omitted means `{}`.
+    #[serde(default)]
     pub config: BTreeMap<String, String>,
     /// Password / app password / refresh token. Encrypted at rest, never returned.
     pub secret: String,
@@ -1041,6 +1043,37 @@ mod tests {
 
         assert_eq!(wire(&untouched), json!({}));
         assert_eq!(wire(&cleared), json!({ "dueAt": null }));
+    }
+
+    #[test]
+    fn create_account_input_defaults_label_and_config() {
+        // API §4.1/§4.2: label is optional (the store falls back to email) and
+        // config defaults to an empty object.
+        let minimal: CreateAccountInput = serde_json::from_value(json!({
+            "provider": "imap",
+            "email": "me@example.com",
+            "secret": ""
+        }))
+        .expect("parses without label/config");
+        assert_eq!(minimal.label, "");
+        assert!(minimal.config.is_empty());
+        assert_eq!(minimal.send, None);
+
+        // The camelCase spellings still bind when the fields are present.
+        let full: CreateAccountInput = serde_json::from_value(json!({
+            "provider": "imap",
+            "label": "工作",
+            "email": "me@example.com",
+            "config": {"host": "imap.example.com"},
+            "secret": "pw",
+            "send": {"smtpHost": "smtp.example.com"}
+        }))
+        .expect("parses");
+        assert_eq!(full.label, "工作");
+        assert_eq!(
+            full.config.get("host").map(String::as_str),
+            Some("imap.example.com")
+        );
     }
 
     #[test]

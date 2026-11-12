@@ -128,7 +128,7 @@ fn payload(rule: &Rule) -> Result<String> {
 
 fn query_all(conn: &Connection) -> Result<Vec<RuleRow>> {
     let mut statement = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM rules ORDER BY order_index ASC, created_at ASC, id ASC"
+        "SELECT {COLUMNS} FROM rules ORDER BY order_index ASC, created_at ASC, rowid ASC"
     ))?;
     let mut rows = statement.query([])?;
     let mut rules = Vec::new();
@@ -683,6 +683,37 @@ mod tests {
             Ok(())
         })
         .expect("every refusal is typed");
+    }
+
+    #[test]
+    fn listing_breaks_order_index_ties_by_insertion_order() {
+        let db = store();
+        let category_id = category(&db);
+        // Same order index and same timestamp: insertion order decides.
+        db.transaction(|tx| {
+            for (id, name) in [("b", "第二"), ("a", "第一")] {
+                tx.execute(
+                    "INSERT INTO rules
+                            (id, name, category_id, tree_json, enabled, order_index,
+                             created_at, updated_at)
+                     VALUES (?1, ?2, ?3, '{\"kind\":\"field\",\"field\":\"subject\",\"op\":\"contains\",\"value\":\"周报\"}',
+                             1, 0, '2026-11-12T00:00:00.000Z', '2026-11-12T00:00:00.000Z')",
+                    params![id, name, &category_id],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("fixtures");
+
+        let listed = db.read(list).expect("list");
+        assert_eq!(
+            listed
+                .iter()
+                .map(|rule| rule.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "a"],
+            "ties keep insertion order"
+        );
     }
 
     #[test]

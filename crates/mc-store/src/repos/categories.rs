@@ -110,7 +110,7 @@ fn payload(category: &Category) -> String {
 
 fn query_all(conn: &Connection) -> Result<Vec<CategoryRow>> {
     let mut statement = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM categories ORDER BY created_at ASC, id ASC"
+        "SELECT {COLUMNS} FROM categories ORDER BY created_at ASC, rowid ASC"
     ))?;
     let mut rows = statement.query([])?;
     let mut categories = Vec::new();
@@ -479,6 +479,36 @@ mod tests {
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
             vec![first.id.as_str(), second.id.as_str()]
+        );
+    }
+
+    #[test]
+    fn listing_breaks_timestamp_ties_by_insertion_order() {
+        let db = store();
+        // Identical timestamps to the millisecond: a random UUID primary key
+        // must not decide the order, or the listing flakes between runs.
+        db.transaction(|tx| {
+            for (id, name) in [("b", "第二"), ("a", "第一")] {
+                tx.execute(
+                    "INSERT INTO categories
+                            (id, name, enter_todo, broadcast, created_at, updated_at)
+                     VALUES (?1, ?2, 0, 0,
+                             '2026-11-12T00:00:00.000Z', '2026-11-12T00:00:00.000Z')",
+                    params![id, name],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("fixtures");
+
+        let listed = db.read(list).expect("list");
+        assert_eq!(
+            listed
+                .iter()
+                .map(|category| category.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "a"],
+            "ties keep insertion order"
         );
     }
 

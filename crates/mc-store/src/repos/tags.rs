@@ -425,7 +425,7 @@ pub fn tags_for_messages(conn: &Connection, message_ids: &[String]) -> Result<Ve
            FROM mail_tags mt
            JOIN tags t ON t.id = mt.tag_id
           WHERE mt.message_id IN ({})
-          ORDER BY mt.message_id ASC, mt.created_at ASC, t.id ASC",
+          ORDER BY mt.message_id ASC, mt.created_at ASC, mt.rowid ASC",
         placeholders(unique.len())
     );
     Ok(query_tags(conn, &sql, &unique)?

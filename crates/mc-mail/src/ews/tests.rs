@@ -800,6 +800,41 @@ fn send_failure_is_a_typed_value_with_no_secret() {
     }
 }
 
+#[test]
+fn the_source_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<EwsSource>();
+}
+
+#[test]
+fn fetch_scopes_an_explicit_folder() {
+    let transport = FakeTransport::new(|_| body_out(http(200, find_item_response(&[], true))));
+    let source = make_source(transport.clone());
+    futures::executor::block_on(source.fetch(FetchOptions {
+        folder_id: Some("f-archive".to_owned()),
+        ..FetchOptions::default()
+    }))
+    .expect("fetch");
+    assert!(
+        transport.requests()[0]
+            .body
+            .contains("<t:FolderId Id=\"f-archive\"/>")
+    );
+}
+
+#[test]
+fn an_m365_host_is_refused_before_any_request() {
+    let transport = FakeTransport::new(|_| body_out(http(200, "")));
+    let _ = EwsSource::new(
+        account(&[("ewsUrl", "https://outlook.office.com/EWS/Exchange.asmx")]),
+        transport.clone(),
+    );
+    assert!(
+        transport.requests().is_empty(),
+        "refusing at construction must never send M365 EWS traffic"
+    );
+}
+
 /* ---------------------------------- NTLM --------------------------------- */
 
 #[test]

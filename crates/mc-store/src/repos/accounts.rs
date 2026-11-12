@@ -219,8 +219,18 @@ fn apply_send_input(config: &mut BTreeMap<String, String>, send: &AccountSendInp
     set_field(config, "smtpUser", send.smtp_user.as_deref());
     set_field(config, "ewsUrl", send.ews_url.as_deref());
     set_field(config, "authMode", send.auth_mode.map(auth_mode_wire));
-    set_field(config, "signature", send.signature.as_deref());
-    set_field(config, "displayName", send.display_name.as_deref());
+    set_field(
+        config,
+        "signature",
+        send.signature.as_ref().map(|v| v.as_deref().unwrap_or("")),
+    );
+    set_field(
+        config,
+        "displayName",
+        send.display_name
+            .as_ref()
+            .map(|v| v.as_deref().unwrap_or("")),
+    );
 }
 
 fn has_ciphertext(cipher: Option<&str>) -> bool {
@@ -753,8 +763,8 @@ mod tests {
             smtp_password: Some("s3cret".to_owned()),
             ews_url: None,
             auth_mode: Some(MailAuthMode::Password),
-            signature: Some("-- \n张三".to_owned()),
-            display_name: Some("张三".to_owned()),
+            signature: Some(Some("-- \n张三".to_owned())),
+            display_name: Some(Some("张三".to_owned())),
         }
     }
 

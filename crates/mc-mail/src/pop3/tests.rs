@@ -89,8 +89,9 @@ async fn first_fetch_reports_every_message_newest_first() {
     assert_eq!(result.emails[0].subject, "u3");
     assert_eq!(
         result.emails[0].sent_at.to_rfc3339(),
-        "2026-11-10T09:30:00+08:00",
-        "sent_at comes from the Date header with the sender's offset"
+        "2026-11-10T01:30:00+00:00",
+        "sent_at is the Date header's instant (the shared parser normalises \
+         the offset, not the instant)"
     );
 }
 

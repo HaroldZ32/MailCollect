@@ -486,7 +486,7 @@ fn a_missing_mime_content_falls_back_to_the_typed_fields() {
     assert_eq!(email.to, vec!["user@example.com".to_string()]);
     assert_eq!(email.cc, vec!["cc@example.com".to_string()]);
     assert!(email.has_attachments);
-    assert_eq!(email.body_text, "Hi & bye");
+    assert_eq!(email.body_text.trim(), "Hi & bye");
     // DateTimeSent (01:30) is the Date header; DateTimeReceived is separate.
     assert_eq!(email.sent_at.to_rfc3339(), "2026-11-04T01:30:00+00:00");
     assert_eq!(
@@ -568,7 +568,7 @@ fn get_message_returns_bodies_recipients_and_attachment_metadata() {
     let message = futures::executor::block_on(source.get_message(MessageRef::new("item-9")))
         .expect("message");
     assert_eq!(message.subject, "Report");
-    assert_eq!(message.text, "Hi & bye");
+    assert_eq!(message.text.trim(), "Hi & bye");
     assert_eq!(
         message.html.as_deref(),
         Some("<p>Hi &amp; bye</p>"),

@@ -1,43 +1,29 @@
 //! EWS item XML → contract types.
 //!
 //! Two paths, exactly like the reference implementation:
-//! 1. `MimeContent` is present → parse the MIME bytes with `mail-parser`
-//!    (headers, bodies, threading hints). This is the normal sync path because
-//!    the pipeline needs the RFC 2369/2919/3834 headers.
+//! 1. `MimeContent` is present → parse the MIME bytes with the shared
+//!    [`crate::mime`] parser (headers, bodies, threading hints, attachments).
+//!    This is the normal sync path because the pipeline needs the
+//!    RFC 2369/2919/3834 headers.
 //! 2. `MimeContent` is absent or unparsable → assemble the message from the
 //!    EWS typed fields (`Subject`, `Body`, `From`, `DateTimeSent`, …). Fewer
 //!    headers, but never a dropped message.
 //!
-//! `bodyText` stays raw: quote/signature stripping is the pipeline lane's job.
+//! `bodyText` stays raw: quote/signature stripping is the pipeline lane's job
+//! (`crate::mime::quoted`).
 
-use std::collections::BTreeMap;
-
-use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone as _, Utc};
-use mail_parser::{Address, MessageParser};
+use chrono::{DateTime, FixedOffset, Utc};
 
 use crate::autodiscover::{XmlElement, xml_attr, xml_first, xml_text};
+use crate::mime::{normalize_message_id, parse_message, stable_message_id};
 use crate::types::{AttachmentInfo, MessageBody, RawEmail};
 
 use super::soap::{mailbox_addresses, parse_date, parse_integer};
 
-/// The headers the pipeline is allowed to reason about (the `RawEmail.headers`
-/// contract). Anything else is neither stored nor sent to a model.
-pub const ALLOWED_HEADERS: [&str; 9] = [
-    "list-id",
-    "list-unsubscribe",
-    "list-post",
-    "precedence",
-    "auto-submitted",
-    "return-path",
-    "message-id",
-    "in-reply-to",
-    "references",
-];
-
 /// Build a [`RawEmail`] from the MIME bytes of one item.
 ///
-/// `None` when the bytes are not a message the parser accepts; the caller then
-/// falls back to the typed fields instead of dropping the message.
+/// `None` when the bytes are not a message the shared parser accepts; the
+/// caller then falls back to the typed fields instead of dropping the message.
 #[must_use]
 pub fn raw_email_from_mime(
     account_id: &str,
@@ -45,35 +31,31 @@ pub fn raw_email_from_mime(
     mime: Vec<u8>,
     received_at: Option<DateTime<FixedOffset>>,
 ) -> Option<RawEmail> {
-    let message = MessageParser::default().parse_owned(mime)?;
-    let (from_name, from_email) = sender(&message);
-    let headers = pick_headers(&message);
-    let sent_at = message
-        .date()
-        .and_then(parser_datetime)
+    let parsed = parse_message(&mime).ok()?;
+    let message_id = parsed.message_id().map_or_else(
+        || stable_message_id(account_id, uid),
+        |id| format!("<{id}>"),
+    );
+    let thread_id = parsed.refs.thread_hint().map(str::to_owned);
+    let sent_at = parsed
+        .date
+        .map(|value| value.fixed_offset())
         .or(received_at)
         .unwrap_or_else(|| Utc::now().fixed_offset());
-    let message_id = message
-        .message_id()
-        .map(normalize_message_id)
-        .unwrap_or_else(|| format!("<{account_id}.{uid}@mailcollect.local>"));
-    let thread_id = thread_hint(&headers);
     Some(RawEmail {
         uid: uid.to_owned(),
         message_id,
         thread_id,
-        from_name,
-        from_email,
-        to: collect_addresses(message.to()),
-        cc: collect_addresses(message.cc()),
-        subject: message.subject().unwrap_or_default().to_owned(),
+        from_name: parsed.from_name,
+        from_email: parsed.from_email,
+        to: parsed.to,
+        cc: parsed.cc,
+        subject: parsed.subject,
         sent_at,
-        body_text: message
-            .body_text(0)
-            .map(|text| text.into_owned())
-            .unwrap_or_default(),
-        has_attachments: message.attachments().next().is_some(),
-        headers,
+        body_text: parsed.text,
+        // Inline images count as attachments on the wire (reference parity).
+        has_attachments: !parsed.attachments.is_empty(),
+        headers: parsed.headers,
     })
 }
 
@@ -87,7 +69,7 @@ pub fn raw_email_from_item(
 ) -> RawEmail {
     let (html, raw_text) = bodies(item);
     let body_text = match html.as_deref() {
-        Some(html) => body_text_from_html(html),
+        Some(html) => mail_parser::html_to_text(html),
         None => raw_text.unwrap_or_default(),
     };
     let (from_name, from_email) = sender_from_item(item);
@@ -97,9 +79,11 @@ pub fn raw_email_from_item(
     RawEmail {
         uid: uid.to_owned(),
         message_id: xml_text(item, "InternetMessageId")
-            .as_deref()
-            .map(normalize_message_id)
-            .unwrap_or_else(|| format!("<{account_id}.{uid}@mailcollect.local>")),
+            .and_then(|raw| normalize_message_id(&raw))
+            .map_or_else(
+                || stable_message_id(account_id, uid),
+                |id| format!("<{id}>"),
+            ),
         thread_id: None,
         from_name,
         from_email,
@@ -109,7 +93,7 @@ pub fn raw_email_from_item(
         sent_at,
         body_text,
         has_attachments: flag(xml_text(item, "HasAttachments")),
-        headers: BTreeMap::new(),
+        headers: std::collections::BTreeMap::new(),
     }
 }
 
@@ -122,7 +106,7 @@ pub fn message_body_from_item(
 ) -> MessageBody {
     let (html, raw_text) = bodies(item);
     let text = match (&html, raw_text) {
-        (Some(html), _) => body_text_from_html(html),
+        (Some(html), _) => mail_parser::html_to_text(html),
         (None, Some(text)) => text,
         (None, None) => String::new(),
     };
@@ -163,18 +147,9 @@ pub fn attachments_from_item(item: &XmlElement) -> Vec<AttachmentInfo> {
             // ItemAttachment (an embedded message) cannot be downloaded as bytes.
             continue;
         }
-        let Some(id) = xml_first(attachment, "AttachmentId").and_then(|id| xml_attr(id, "Id"))
-        else {
-            continue;
-        };
-        attachments.push(AttachmentInfo {
-            id: id.to_owned(),
-            filename: xml_text(attachment, "Name").unwrap_or_else(|| "attachment".to_owned()),
-            mime_type: xml_text(attachment, "ContentType")
-                .unwrap_or_else(|| "application/octet-stream".to_owned()),
-            size: parse_integer(xml_text(attachment, "Size")),
-            inline: flag(xml_text(attachment, "IsInline")),
-        });
+        if let Some(info) = attachment_info(attachment) {
+            attachments.push(info);
+        }
     }
     attachments
 }
@@ -227,258 +202,57 @@ fn flag(value: Option<String>) -> bool {
         .unwrap_or(false)
 }
 
-fn sender(message: &mail_parser::Message<'_>) -> (Option<String>, String) {
-    let Some(list) = message.from() else {
-        return (None, String::new());
-    };
-    for address in list.iter() {
-        if let Address::Mailbox(mailbox) = address {
-            return (
-                mailbox.name().map(str::to_owned),
-                mailbox.address().unwrap_or_default().to_owned(),
-            );
-        }
-    }
-    (None, String::new())
-}
-
-fn collect_addresses(list: Option<mail_parser::AddressList<'_>>) -> Vec<String> {
-    let mut addresses = Vec::new();
-    let Some(list) = list else {
-        return addresses;
-    };
-    for address in list.iter() {
-        match address {
-            Address::Mailbox(mailbox) => {
-                if let Some(value) = mailbox.address() {
-                    addresses.push(value.to_owned());
-                }
-            }
-            Address::Group(group) => {
-                for member in group.mailboxes() {
-                    if let Some(value) = member.address() {
-                        addresses.push(value.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    addresses
-}
-
-fn pick_headers(message: &mail_parser::Message<'_>) -> BTreeMap<String, String> {
-    let mut picked = BTreeMap::new();
-    for header in message.headers() {
-        let name = header.raw_name().to_ascii_lowercase();
-        if !ALLOWED_HEADERS.contains(&name.as_str()) {
-            continue;
-        }
-        let value = String::from_utf8_lossy(header.raw_value());
-        let normalized = collapse_whitespace(&value);
-        if !normalized.is_empty() {
-            picked.insert(name, normalized);
-        }
-    }
-    picked
-}
-
-fn collapse_whitespace(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// `Message-ID` with angle brackets, exactly once.
-fn normalize_message_id(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('<') && trimmed.ends_with('>') {
-        trimmed.to_owned()
-    } else {
-        format!("<{trimmed}>")
-    }
-}
-
-/// The threading hint both MIME adapters share: the first `References` id, or
-/// `In-Reply-To`.
-fn thread_hint(headers: &BTreeMap<String, String>) -> Option<String> {
-    let candidate = headers
-        .get("references")
-        .and_then(|value| value.split_whitespace().next())
-        .or_else(|| headers.get("in-reply-to").map(String::as_str))?;
-    let trimmed = candidate
-        .trim()
-        .trim_start_matches('<')
-        .trim_end_matches('>');
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
-
-fn parser_datetime(value: mail_parser::DateTime) -> Option<DateTime<FixedOffset>> {
-    let offset_seconds = i32::from(value.tz_hour) * 3_600 + i32::from(value.tz_minute) * 60;
-    let offset_seconds = if value.tz_before_gmt {
-        -offset_seconds
-    } else {
-        offset_seconds
-    };
-    let offset = FixedOffset::east_opt(offset_seconds)?;
-    let date = NaiveDate::from_ymd_opt(
-        i32::from(value.year),
-        u32::from(value.month),
-        u32::from(value.day),
-    )?;
-    let time = date.and_hms_opt(
-        u32::from(value.hour),
-        u32::from(value.minute),
-        u32::from(value.second),
-    )?;
-    offset.from_local_datetime(&time).single()
-}
-
-/// HTML → plain text, mirroring the reference `htmlToText` (no regex crate):
-/// drop `style`/`script` bodies, turn block boundaries into newlines, strip the
-/// remaining tags, decode the handful of entities the reference decodes, then
-/// trim.
-#[must_use]
-pub fn body_text_from_html(html: &str) -> String {
-    let without_styles = strip_element(html, "style");
-    let without_blocks = strip_element(&without_styles, "script");
-    let mut text = String::with_capacity(without_blocks.len());
-    let mut rest = without_blocks.as_str();
-    while let Some(start) = rest.find('<') {
-        text.push_str(&rest[..start]);
-        match rest[start..].find('>') {
-            Some(end) => {
-                let tag = rest[start + 1..start + end].trim().to_ascii_lowercase();
-                if produces_break(&tag) {
-                    text.push('\n');
-                }
-                rest = &rest[start + end + 1..];
-            }
-            None => {
-                text.push_str(&rest[start..]);
-                rest = "";
-            }
-        }
-    }
-    text.push_str(rest);
-    normalize_lines(&decode_entities(&text))
-}
-
-fn produces_break(tag: &str) -> bool {
-    tag.starts_with("br")
-        || tag.starts_with("/p")
-        || tag.starts_with("/div")
-        || tag.starts_with("/li")
-        || tag.starts_with("/tr")
-        || is_heading_close(tag)
-}
-
-fn is_heading_close(tag: &str) -> bool {
-    let bytes = tag.as_bytes();
-    bytes.len() == 3 && bytes.starts_with(b"/h") && (b'1'..=b'6').contains(&bytes[2])
-}
-
-/// Remove `<name …>…</name>` (case-insensitive); an unclosed element drops the
-/// remainder, matching an unterminated regex match in the reference.
-fn strip_element(html: &str, name: &str) -> String {
-    let lower = html.to_ascii_lowercase();
-    let open = format!("<{name}");
-    let close = format!("</{name}>");
-    let mut out = String::with_capacity(html.len());
-    let mut cursor = 0usize;
-    while let Some(relative) = lower[cursor..].find(&open) {
-        let start = cursor + relative;
-        out.push_str(&html[cursor..start]);
-        match lower[start..].find(&close) {
-            Some(end) => cursor = start + end + close.len(),
-            None => {
-                cursor = html.len();
-                break;
-            }
-        }
-    }
-    out.push_str(&html[cursor..]);
-    out
-}
-
-fn decode_entities(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find('&') {
-        out.push_str(&rest[..start]);
-        let Some(end) = rest[start..].find(';') else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        let entity = rest[start + 1..start + end].to_ascii_lowercase();
-        let replacement = match entity.as_str() {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" | "#39" => Some('\''),
-            "nbsp" => Some(' '),
-            _ => None,
-        };
-        match replacement {
-            Some(character) => {
-                out.push(character);
-                rest = &rest[start + end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[start + 1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Trim trailing blanks before newlines, collapse 3+ newlines to 2, trim ends.
-fn normalize_lines(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut pending = 0usize;
-    for line in text.split('\n') {
-        let line = line.trim_end_matches([' ', '\t']);
-        if line.is_empty() {
-            pending += 1;
-            continue;
-        }
-        if !out.is_empty() {
-            for _ in 0..pending.clamp(1, 2) {
-                out.push('\n');
-            }
-        }
-        out.push_str(line);
-        pending = 0;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn html_to_text_mirrors_the_reference_shape() {
-        let html = "<style>p{}</style><p>Hello&nbsp;<b>world</b>&amp; bye</p><script>x()</script>";
-        assert_eq!(body_text_from_html(html), "Hello world& bye");
-        assert_eq!(body_text_from_html("<br>a<br/>b"), "a\nb");
-        assert_eq!(body_text_from_html("<div>x</div><div>y</div>"), "x\ny");
-        assert_eq!(body_text_from_html("&lt;tag&gt;").as_str(), "<tag>");
+    fn mime_content_is_parsed_by_the_shared_parser() {
+        let mime = concat!(
+            "Message-ID: <m@example.com>\r\n",
+            "From: Alice <alice@example.com>\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Hi\r\n",
+            "Date: Tue, 04 Nov 2026 09:00:00 +0800\r\n",
+            "List-Id: <news.example.com>\r\n",
+            "In-Reply-To: <parent@example.com>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/plain; charset=\"utf-8\"\r\n",
+            "\r\n",
+            "Body"
+        )
+        .as_bytes()
+        .to_vec();
+        let email = raw_email_from_mime("acc", "item-1", mime, None).expect("parses");
+        assert_eq!(email.message_id, "<m@example.com>");
+        assert_eq!(email.thread_id.as_deref(), Some("parent@example.com"));
+        assert_eq!(email.subject, "Hi");
+        assert_eq!(email.from_name.as_deref(), Some("Alice"));
+        assert_eq!(email.from_email, "alice@example.com");
+        assert_eq!(email.to, vec!["bob@example.com".to_owned()]);
+        assert_eq!(email.body_text.trim(), "Body");
+        assert_eq!(
+            email.headers.get("list-id").map(String::as_str),
+            Some("<news.example.com>")
+        );
     }
 
     #[test]
-    fn message_ids_get_exactly_one_pair_of_brackets() {
-        assert_eq!(normalize_message_id("m@example.com"), "<m@example.com>");
-        assert_eq!(normalize_message_id("<m@example.com>"), "<m@example.com>");
+    fn unparsable_mime_returns_none_for_the_field_fallback() {
+        assert!(raw_email_from_mime("acc", "item-1", Vec::new(), None).is_none());
     }
 
     #[test]
-    fn thread_hint_prefers_references_then_in_reply_to() {
-        let mut headers = BTreeMap::new();
-        headers.insert("references".to_owned(), "<a@x> <b@x>".to_owned());
-        headers.insert("in-reply-to".to_owned(), "<b@x>".to_owned());
-        assert_eq!(thread_hint(&headers).as_deref(), Some("a@x"));
-        headers.remove("references");
-        assert_eq!(thread_hint(&headers).as_deref(), Some("b@x"));
+    fn an_html_field_body_is_converted_to_text_by_the_shared_converter() {
+        let item = crate::autodiscover::parse_xml_document(
+            "<t:Message xmlns:t=\"x\"><t:ItemId Id=\"i\"/>\
+             <t:Body BodyType=\"HTML\">&lt;p&gt;Hi &amp;amp; bye&lt;/p&gt;</t:Body>\
+             </t:Message>",
+            "fixture",
+        )
+        .expect("parses");
+        let body = message_body_from_item(&item, "i", None);
+        assert_eq!(body.html.as_deref(), Some("<p>Hi &amp; bye</p>"));
+        assert!(body.text.contains("Hi & bye"), "{}", body.text);
     }
 }

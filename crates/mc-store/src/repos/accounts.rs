@@ -707,6 +707,10 @@ pub fn delete(conn: &Connection, id: &str) -> Result<bool> {
 
 /// Stamps an account's last successful sync time.
 ///
+/// The stamp is a write, so it appends its own `update` change-log row
+/// (`{"id", "lastSyncAt"}`): the sync seam must see every write (AC-M1-21), and
+/// a device replaying the stream learns when the account last synced.
+///
 /// # Errors
 ///
 /// Returns [`StoreError::NotFound`] for an unknown id and
@@ -1068,10 +1072,24 @@ mod tests {
             record.last_sync_at.as_deref(),
             Some("2026-11-12T03:00:00.000Z")
         );
+
+        let entries = log(&db);
+        assert_eq!(entries.len(), 2, "create insert plus one last-sync update");
+        assert_eq!(entries[1].entity, "accounts");
+        assert_eq!(entries[1].op, Op::Update);
+        assert!(
+            entries[1]
+                .payload
+                .contains("\"lastSyncAt\":\"2026-11-12T03:00:00.000Z\""),
+            "the stamp is on the sync seam: {}",
+            entries[1].payload
+        );
+
         assert!(
             db.transaction(|tx| set_last_sync(tx, "missing", "2026-11-12T03:00:00.000Z"))
                 .is_err()
         );
+        assert_eq!(log(&db).len(), 2, "a failed stamp writes nothing");
     }
 
     fn seed_children(db: &Db, account: &str) {

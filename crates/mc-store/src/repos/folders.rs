@@ -6,6 +6,12 @@
 //! the stored role and unread count writes nothing, so a sync that re-reports
 //! the same folder leaves both the row and the change log untouched.
 //!
+//! Deleting a folder is a cascade in the schema (`messages.folder_id ->
+//! folders.id`, and onward to attachments / tags / categories / todos); like
+//! the account path, every cascaded row is selected first and logged with
+//! `op=delete`, so a folder-set shrink can never drop mail off the sync seam
+//! (AC-M1-21).
+//!
 //! The schema accepts two extra role spellings the shared [`FolderRole`] does
 //! not model (`templates`, `outbox`) plus `none`; they read back as
 //! [`FolderRole::Other`] and are stored as `none` when written.
@@ -307,10 +313,100 @@ pub fn upsert(conn: &Connection, folder: &Folder) -> Result<FolderRecord> {
     })
 }
 
+/// Change-log payload for a row removed by the folder cascade.
+fn cascade_payload(id: &str, folder: &FolderRecord) -> String {
+    serde_json::json!({
+        "id": id,
+        "accountId": &folder.account_id,
+        "folderId": &folder.id,
+        "path": &folder.path,
+    })
+    .to_string()
+}
+
+/// Appends one `delete` row per id produced by `sql` (whose single `?1` is the
+/// folder id being removed).
+fn log_ids(conn: &Connection, entity: &str, sql: &str, folder: &FolderRecord) -> Result<()> {
+    let mut statement = conn.prepare(sql)?;
+    let mut rows = statement.query([&folder.id])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        ids.push(row.get::<_, String>(0)?);
+    }
+    for id in ids {
+        change_log::append(conn, entity, &id, Op::Delete, &cascade_payload(&id, folder))?;
+    }
+    Ok(())
+}
+
+/// Appends one `delete` row per `(a, b)` pair produced by `sql`, using `a:b`
+/// as the entity id (composite primary keys).
+fn log_pairs(conn: &Connection, entity: &str, sql: &str, folder: &FolderRecord) -> Result<()> {
+    let mut statement = conn.prepare(sql)?;
+    let mut rows = statement.query([&folder.id])?;
+    let mut pairs = Vec::new();
+    while let Some(row) = rows.next()? {
+        pairs.push((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+    }
+    for (first, second) in pairs {
+        let id = format!("{first}:{second}");
+        change_log::append(conn, entity, &id, Op::Delete, &cascade_payload(&id, folder))?;
+    }
+    Ok(())
+}
+
+/// Logs every row the `messages.folder_id` cascade is about to remove: the
+/// messages first, then the attachments / tags / categories / todos that hang
+/// off them. A folder-set shrink is a write on the sync seam, never a silent
+/// discard (AC-M1-21).
+fn log_cascade(conn: &Connection, folder: &FolderRecord) -> Result<()> {
+    log_ids(
+        conn,
+        "attachments",
+        "SELECT a.id FROM attachments a
+           JOIN messages m ON m.id = a.message_id
+          WHERE m.folder_id = ?1",
+        folder,
+    )?;
+    log_pairs(
+        conn,
+        "mail_tags",
+        "SELECT message_id, tag_id FROM mail_tags
+          WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1)",
+        folder,
+    )?;
+    log_pairs(
+        conn,
+        "mail_categories",
+        "SELECT message_id, category_id FROM mail_categories
+          WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1)",
+        folder,
+    )?;
+    log_ids(
+        conn,
+        "todos",
+        "SELECT id FROM todos
+          WHERE source_message_id IN (SELECT id FROM messages WHERE folder_id = ?1)",
+        folder,
+    )?;
+    log_ids(
+        conn,
+        "messages",
+        "SELECT id FROM messages WHERE folder_id = ?1",
+        folder,
+    )?;
+    Ok(())
+}
+
 /// Replaces one account's folder set with the server's current answer.
 ///
-/// Paths the server no longer reports are deleted (and logged with `op=delete`);
-/// known paths are upserted idempotently. Returns the resulting folder list.
+/// Paths the server no longer reports are deleted (and logged with `op=delete`).
+/// Because the schema cascades `messages.folder_id -> folders.id`, every
+/// message in a removed folder — plus its attachments, tags, categories and
+/// todos — is selected first and logged too, so the sync seam replays the whole
+/// removal instead of silently losing mail (AC-M1-21). Known paths are upserted
+/// idempotently, so a no-op replace writes nothing. Returns the resulting folder
+/// list.
 ///
 /// # Errors
 ///
@@ -333,6 +429,7 @@ pub fn replace(conn: &Connection, account_id: &str, folders: &[Folder]) -> Resul
         if desired.contains_key(existing.path.as_str()) {
             continue;
         }
+        log_cascade(conn, &existing)?;
         conn.execute("DELETE FROM folders WHERE id = ?1", [&existing.id])?;
         change_log::append(
             conn,
@@ -541,6 +638,166 @@ mod tests {
             .collect();
         assert_eq!(deletes.len(), 2, "each removed folder is logged");
         assert!(deletes.iter().all(|entry| entry.entity == "folders"));
+    }
+
+    #[test]
+    fn replace_logs_every_cascaded_message_row() {
+        let db = store();
+        seed_account(&db);
+        db.transaction(|tx| upsert(tx, &folder("INBOX", FolderRole::Inbox, 1)))
+            .expect("seed folder");
+        let folder_id: String = db
+            .read(|conn| {
+                Ok(
+                    conn.query_row("SELECT id FROM folders WHERE path = 'INBOX'", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .expect("folder id");
+
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO messages (id, account_id, folder_id, remote_key, sent_at,
+                                       created_at, updated_at)
+                 VALUES ('m1', ?1, ?2, 'imap:INBOX:1:1',
+                         '2026-11-12T00:00:00.000Z', 't', 't')",
+                rusqlite::params![ACCOUNT, folder_id],
+            )?;
+            tx.execute(
+                "INSERT INTO attachments (id, message_id, created_at) VALUES ('a1', 'm1', 't')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO tags (id, name, created_at, updated_at)
+                 VALUES ('tg1', 'work', 't', 't')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO mail_tags (message_id, tag_id, created_at)
+                 VALUES ('m1', 'tg1', 't')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO categories (id, name, created_at, updated_at)
+                 VALUES ('c1', '工作', 't', 't')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO mail_categories (message_id, category_id, created_at)
+                 VALUES ('m1', 'c1', 't')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO todos (id, title, owner, kind, evidence_quote,
+                                    source_message_id, created_at, updated_at)
+                 VALUES ('td1', 'plan', 'me', 'action', 'plan', 'm1', 't', 't')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed message and its dependants");
+
+        let remaining = db
+            .transaction(|tx| replace(tx, ACCOUNT, &[folder("Archive", FolderRole::Archive, 0)]))
+            .expect("replace");
+        assert_eq!(remaining.len(), 1, "only Archive survives");
+
+        let deletes: Vec<Entry> = log(&db)
+            .into_iter()
+            .filter(|entry| entry.op == Op::Delete)
+            .collect();
+        for (entity, id) in [
+            ("messages", "m1"),
+            ("attachments", "a1"),
+            ("mail_tags", "m1:tg1"),
+            ("mail_categories", "m1:c1"),
+            ("todos", "td1"),
+            ("folders", folder_id.as_str()),
+        ] {
+            assert!(
+                deletes
+                    .iter()
+                    .any(|entry| entry.entity == entity && entry.entity_id == id),
+                "missing delete row for {entity} {id}"
+            );
+        }
+        assert!(
+            deletes
+                .iter()
+                .filter(|entry| entry.entity != "folders")
+                .all(|entry| entry.payload.contains("\"folderId\"")),
+            "cascaded rows carry the folder context"
+        );
+
+        for table in [
+            "messages",
+            "attachments",
+            "mail_tags",
+            "mail_categories",
+            "todos",
+        ] {
+            let count: i64 = db
+                .read(|conn| {
+                    Ok(
+                        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                            row.get(0)
+                        })?,
+                    )
+                })
+                .expect("count");
+            assert_eq!(count, 0, "{table} rows really cascaded away");
+        }
+    }
+
+    #[test]
+    fn a_no_op_replace_writes_nothing() {
+        let db = store();
+        seed_account(&db);
+        db.transaction(|tx| upsert(tx, &folder("INBOX", FolderRole::Inbox, 1)))
+            .expect("seed");
+        let before = log(&db).len();
+
+        let remaining = db
+            .transaction(|tx| replace(tx, ACCOUNT, &[folder("INBOX", FolderRole::Inbox, 1)]))
+            .expect("no-op replace");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(
+            log(&db).len(),
+            before,
+            "a no-op replace writes neither rows nor change entries"
+        );
+    }
+
+    #[test]
+    fn stored_template_and_outbox_roles_read_back_as_other() {
+        let db = store();
+        seed_account(&db);
+        db.transaction(|tx| {
+            for (id, path, role) in [
+                ("f-templates", "Templates", "templates"),
+                ("f-outbox", "Outbox", "outbox"),
+            ] {
+                tx.execute(
+                    "INSERT INTO folders
+                            (id, account_id, path, name, role, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?3, ?4, 't', 't')",
+                    rusqlite::params![id, ACCOUNT, path, role],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("raw role rows");
+
+        for path in ["Templates", "Outbox"] {
+            let record = db
+                .read(|conn| get(conn, ACCOUNT, path))
+                .expect("get")
+                .expect("row");
+            assert_eq!(record.role, FolderRole::Other, "{path}");
+        }
+        let listed = db.read(|conn| list(conn, ACCOUNT)).expect("list");
+        assert!(listed.iter().all(|entry| entry.role == FolderRole::Other));
     }
 
     #[test]

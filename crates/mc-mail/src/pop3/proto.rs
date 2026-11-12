@@ -89,8 +89,13 @@ pub fn stat_count(text: &str) -> Option<u32> {
 /// and the terminating `.`).
 ///
 /// Damaged rows are skipped rather than failing the pass: one malformed line
-/// must not hide the other messages. A row is kept only when its number is a
-/// positive integer and its UIDL is non-empty and dot-free.
+/// must not hide the other messages. A row is kept when its number is a positive
+/// integer and its UIDL is non-empty.
+///
+/// A unique-id is any printable ASCII (RFC 1939 §7), dots included — a filter
+/// would silently drop such a message from every pass, so there is none. The
+/// multi-line reader stops on the line that is exactly `.`, which a listing row
+/// (`<number> <uidl>`) can never be.
 #[must_use]
 pub fn uidl_entries(payload: &[u8]) -> Vec<UidlEntry> {
     let mut entries = Vec::new();
@@ -108,7 +113,7 @@ pub fn uidl_entries(payload: &[u8]) -> Vec<UidlEntry> {
             continue;
         };
         let uidl = uidl.trim();
-        if number == 0 || uidl.is_empty() || uidl.contains('.') {
+        if number == 0 || uidl.is_empty() {
             continue;
         }
         entries.push(UidlEntry {
@@ -197,8 +202,10 @@ mod tests {
     }
 
     #[test]
-    fn uidl_listing_skips_damaged_rows() {
-        let payload = b"1 AAA\r\n2 BBB\r\nnot-a-row\r\n0 ZERO\r\n3 .\r\n4 CCC\r\n";
+    fn uidl_listing_skips_damaged_rows_but_keeps_dots() {
+        // RFC 1939 §7 allows any printable ASCII in a unique-id: `a.b` and `.`
+        // are legal and must not be filtered away (F1).
+        let payload = b"1 AAA\r\n2 a.b\r\nnot-a-row\r\n0 ZERO\r\n3 .\r\n4 CCC\r\n";
         let entries = uidl_entries(payload);
         assert_eq!(
             entries,
@@ -209,7 +216,11 @@ mod tests {
                 },
                 UidlEntry {
                     message_number: 2,
-                    uidl: "BBB".to_owned()
+                    uidl: "a.b".to_owned()
+                },
+                UidlEntry {
+                    message_number: 3,
+                    uidl: ".".to_owned()
                 },
                 UidlEntry {
                     message_number: 4,

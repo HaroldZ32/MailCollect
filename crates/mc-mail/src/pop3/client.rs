@@ -54,15 +54,22 @@ impl Session {
 
     /// `USER` then `PASS`.
     ///
-    /// A rejected `PASS` is [`MailError::auth`] — the user must fix a
-    /// credential, retrying cannot help. OAuth2/`AUTH` is out of scope (the
-    /// v1.1 adapter supported the same two commands).
+    /// A `-ERR` on either command is [`MailError::auth`]: the user must fix a
+    /// credential and retrying cannot help. A rejected login NAME is a login
+    /// problem, not a protocol violation, so it must not surface as "无法识别的
+    /// 响应". OAuth2/`AUTH` is out of scope (the v1.1 adapter supported the same
+    /// two commands).
     fn authenticate(&mut self, user: &str, password: &str) -> Result<(), MailError> {
         self.send(&format!("USER {user}"), "POP3 认证")?;
-        self.expect_ok("POP3 认证")?;
+        self.expect_login_ok()?;
         // The password goes on the wire exactly once and is never formatted into
         // an error, a log line or a `Debug` output.
         self.send(&format!("PASS {password}"), "POP3 认证")?;
+        self.expect_login_ok()
+    }
+
+    /// Require a `+OK` for one login step, classifying a refusal as `Auth`.
+    fn expect_login_ok(&mut self) -> Result<(), MailError> {
         match self.read_status("POP3 认证")? {
             Status::Ok(_) => Ok(()),
             Status::Err(text) => Err(MailError::auth(format!(

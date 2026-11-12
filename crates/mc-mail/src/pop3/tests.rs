@@ -270,6 +270,66 @@ async fn dot_stuffed_lines_survive_the_retrieval() {
 }
 
 #[tokio::test]
+async fn a_uidl_containing_a_dot_is_neither_dropped_nor_refetched() {
+    // RFC 1939 §7 permits '.' in a unique-id. Dropping such a row would leave
+    // the message permanently invisible: never fetched, never in the cursor.
+    let server = FakePop3::start(FakePlan::with_messages(mailbox(&["a.b", "plain"])));
+    let source = source(&server);
+
+    let first = source
+        .fetch(FetchOptions::default())
+        .await
+        .expect("first pass");
+    let uids: Vec<&str> = first
+        .emails
+        .iter()
+        .map(|email| email.uid.as_str())
+        .collect();
+    assert!(uids.contains(&"a.b"), "dotted UIDL was listed: {uids:?}");
+    let cursor = first.cursor.clone().expect("cursor");
+    assert!(
+        cursor.as_str().contains("a.b"),
+        "dotted UIDL reached the cursor: {}",
+        cursor.as_str()
+    );
+
+    let retrievals_before = retr_count(&server);
+    let second = source
+        .fetch(FetchOptions {
+            since: Some(cursor),
+            ..FetchOptions::default()
+        })
+        .await
+        .expect("second pass");
+    assert!(second.emails.is_empty(), "nothing is refetched");
+    assert_eq!(
+        retr_count(&server),
+        retrievals_before,
+        "the dotted UIDL is not retrieved again"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_login_name_is_an_auth_error() {
+    // F2: `USER -ERR` used to surface as a protocol failure ("无法识别的响应");
+    // a wrong login NAME is a credential problem.
+    let mut plan = FakePlan::with_messages(Vec::new());
+    plan.user = "someone-else@example.com".to_owned();
+    let server = FakePop3::start(plan);
+
+    let error = source(&server)
+        .verify()
+        .await
+        .expect_err("USER is rejected");
+
+    assert_eq!(error.code(), MailErrorCode::Auth, "{}", error.message());
+    assert!(!error.retryable());
+    assert!(!error.message().contains("hunter2"), "{}", error.message());
+    assert!(!error.message().contains("无法识别"), "{}", error.message());
+    assert_eq!(server.connections(), 1, "an auth rejection is not retried");
+}
+
+#[tokio::test]
 async fn an_auth_failure_is_typed_and_never_echoes_the_password() {
     let mut plan = FakePlan::with_messages(Vec::new());
     plan.pass_error = Some("-ERR [AUTH] invalid password hunter2".to_owned());

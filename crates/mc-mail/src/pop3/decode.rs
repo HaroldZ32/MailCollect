@@ -15,6 +15,13 @@
 //! - **Stable keys.** A missing `Message-ID` becomes the account-wide fallback
 //!   `<account.uidl@mailcollect.local>`, so dedupe and threading keys are never
 //!   empty.
+//! - **v1.1 thread hint.** `thread_id` is `In-Reply-To`, else the FIRST
+//!   `References` entry (`threadHint` in the behaviour reference), not the
+//!   shared `ThreadRefs::parent_id()` (which prefers the newest ancestor).
+//!   Changing it would re-key threads for accounts synced by v1.1.
+//! - **`has_attachments` ignores inline parts.** An inline `cid:` image is body
+//!   content, not a file the reader must offer for download (the shared
+//!   parser's rule).
 //!
 //! Quoted history and signatures are *not* stripped here (that is
 //! `mc-pipeline`'s job); only the nine allow-listed headers survive the shared
@@ -41,7 +48,7 @@ pub(crate) fn raw_email(account_id: &str, uidl: &str, raw: &[u8]) -> Result<RawE
             .message_id()
             .map(str::to_owned)
             .unwrap_or_else(|| stable_message_id(account_id, uidl)),
-        thread_id: parsed.refs.parent_id().map(str::to_owned),
+        thread_id: thread_hint(&parsed),
         from_name: parsed.from_name.clone(),
         from_email: parsed.from_email.clone(),
         to: parsed.to.clone(),
@@ -116,6 +123,16 @@ fn parse(raw: &[u8], uidl: &str) -> Result<ParsedMessage, MailError> {
             error.message()
         ))
     })
+}
+
+/// The v1.1 reply hint: `In-Reply-To`, else the FIRST `References` entry.
+fn thread_hint(parsed: &ParsedMessage) -> Option<String> {
+    parsed
+        .refs
+        .in_reply_to
+        .first()
+        .or_else(|| parsed.refs.references.first())
+        .cloned()
 }
 
 /// `Date:` as an absolute instant.
@@ -212,11 +229,22 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b1--\r\n";
     }
 
     #[test]
-    fn the_nearest_reference_is_the_thread_hint() {
+    fn the_thread_hint_is_the_first_reference() {
         let raw = b"From: a@example.com\r\nSubject: re\r\n\
 References: <root@example.com> <parent@example.com>\r\n\r\nbody\r\n";
         let email = raw_email("acc-1", "UID2", raw).expect("decode");
-        // `References` is oldest-first, so the last entry is the nearest parent.
+        // v1.1 `threadHint`: the FIRST References entry, so a v1.1-synced
+        // account keeps the same thread keys (the shared parser spells ids
+        // without angle brackets).
+        assert_eq!(email.thread_id.as_deref(), Some("root@example.com"));
+    }
+
+    #[test]
+    fn in_reply_to_beats_references() {
+        let raw = b"From: a@example.com\r\nSubject: re\r\n\
+In-Reply-To: <parent@example.com>\r\n\
+References: <root@example.com> <parent@example.com>\r\n\r\nbody\r\n";
+        let email = raw_email("acc-1", "UID2b", raw).expect("decode");
         assert_eq!(email.thread_id.as_deref(), Some("parent@example.com"));
     }
 
@@ -246,6 +274,27 @@ Content-Type: text/html; charset=utf-8\r\n\r\n\
         let email = raw_email("acc-1", "UID5", WITH_ATTACHMENT).expect("decode");
         assert!(email.has_attachments);
         assert!(email.body_text.contains("see attached"));
+    }
+
+    #[test]
+    fn inline_parts_are_body_content_not_attachments() {
+        // A `cid:` image is body content; only a real file counts as an
+        // attachment (alignment with the shared parser's rule).
+        let raw = b"From: a@example.com\r\nSubject: inline\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/related; boundary=\"b1\"\r\n\r\n\
+--b1\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo\">\r\n\
+--b1\r\nContent-Type: image/png\r\n\
+Content-Disposition: inline; filename=\"logo.png\"\r\n\
+Content-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0=\r\n--b1--\r\n";
+        let email = raw_email("acc-1", "UID7", raw).expect("decode");
+        assert!(
+            !email.has_attachments,
+            "an inline image must not mark the message as carrying attachments"
+        );
+        let body = message_body("UID7", raw).expect("body");
+        assert_eq!(body.attachments.len(), 1, "still listed for the renderer");
+        assert!(body.attachments[0].inline);
     }
 
     #[test]

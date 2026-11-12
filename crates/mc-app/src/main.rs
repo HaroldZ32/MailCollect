@@ -15,6 +15,6 @@ mod print;
 mod theme;
 mod themes;
 
-fn main() {
-    eprintln!("mc-app: iced shell not implemented yet (foundation stub)");
+fn main() -> iced::Result {
+    app::run()
 }

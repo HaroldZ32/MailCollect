@@ -2,16 +2,25 @@
 //! serialization.
 //!
 //! Port of the validated boundary in `packages/shared/src/rules.ts`
-//! (`parseRuleTree` / `validateRuleTree` / `serializeRuleTree`):
+//! (`parseRuleTree` / `validateRuleTree` / `serializeRuleTree`).
 //!
-//! - [`parse_rule_tree`] accepts the versioned document
-//!   `{ "version": 1, "root": { .. } }` and the bare v1.1 node (the legacy TS
-//!   wire form, treated as version 1).
-//! - Every rejection is a [`RuleTreeError`] carrying typed [`RuleIssue`]s with a
-//!   dotted path; there is no panic and no half-built tree.
-//! - [`serialize_rule_tree`] re-validates and emits canonical JSON: struct field
-//!   order is fixed by the type definitions and optional values are omitted, so
-//!   the same tree always produces byte-identical text.
+//! Two serialized shapes exist, deliberately separated (API contract R15):
+//!
+//! - **Wire** (HTTP): the bare v1.1 node union, exactly as
+//!   `packages/shared/src/rules.ts` defines `RuleTree`. Use
+//!   [`serialize_wire_rule_tree`] (validated) or [`RuleTree::to_wire`].
+//! - **Storage** (DB tree JSON / seed hash): the versioned envelope
+//!   `{ "version": 1, "root": { .. } }`, which is what makes C3's "AST version
+//!   bump with no DB migration" true. Use [`serialize_rule_tree`] (validated).
+//!
+//! [`parse_rule_tree`] and [`parse_rule_tree_json`] accept **both** shapes; a
+//! bare node is interpreted as the current AST version, the envelope keeps its
+//! version for the storage read path.
+//!
+//! Every rejection is a [`RuleTreeError`] carrying typed [`RuleIssue`]s with a
+//! dotted path; there is no panic and no half-built tree. Serialization is
+//! canonical: struct field order is fixed by the type definitions and optional
+//! values are omitted, so the same tree always produces byte-identical text.
 //!
 //! Semantic rules: depth counts only AND/OR/NOT (leaves are 0, limit
 //! [`RULE_MAX_DEPTH`]); a field leaf must use an operator its field allows; the
@@ -22,9 +31,10 @@
 use serde_json::{Map, Value};
 
 use crate::ast::{
-    AndNode, DateBasis, DateRange, FieldLeaf, NotNode, OrNode, RULE_AST_VERSION, RULE_MAX_DEPTH,
-    RuleField, RuleIssue, RuleIssueCode, RuleNode, RuleOperator, RulePathSegment, RuleTree,
-    RuleTreeError, RuleValue, RuleValueKind, SemanticLeaf, format_path,
+    AndNode, DateBasis, DateRange, FieldLeaf, NotNode, OrNode, RULE_AST_VERSION,
+    RULE_LAST_N_DAYS_MAX, RULE_LAST_N_DAYS_MIN, RULE_MAX_DEPTH, RuleField, RuleIssue,
+    RuleIssueCode, RuleNode, RuleOperator, RulePathSegment, RuleTree, RuleTreeError, RuleValue,
+    RuleValueKind, SemanticLeaf, format_path,
 };
 
 type Path = Vec<RulePathSegment>;
@@ -85,7 +95,8 @@ pub fn parse_rule_tree_json(json: &str) -> Result<RuleTree, RuleTreeError> {
     parse_rule_tree(&value)
 }
 
-/// 校验后序列化为规范 JSON 文本；非法树不序列化。
+/// 校验后序列化为**存储形态**：`{"version":1,"root":{..}}`（DB tree JSON 与
+/// seed 哈希用）。HTTP wire 用裸节点（[`serialize_wire_rule_tree`] / [`RuleTree::to_wire`]）。
 ///
 /// # Errors
 ///
@@ -97,6 +108,37 @@ pub fn serialize_rule_tree(tree: &RuleTree) -> Result<String, RuleTreeError> {
         return Err(RuleTreeError::new(issues));
     }
     serde_json::to_string(tree).map_err(|error| {
+        RuleTreeError::new(vec![RuleIssue::new(
+            "",
+            RuleIssueCode::InvalidShape,
+            format!("条件树序列化失败：{error}"),
+        )])
+    })
+}
+
+/// 解析 **wire JSON**：裸 v1.1 节点（HTTP 输入）或版本化信封（存储读取路径）。
+///
+/// 与 [`parse_rule_tree_json`] 等价；这个显式名字用于表达「wire 输入」的调用意图。
+///
+/// # Errors
+///
+/// 返回 [`RuleTreeError`]：JSON 语法错误或语义校验失败。
+pub fn from_wire_json(json: &str) -> Result<RuleTree, RuleTreeError> {
+    parse_rule_tree_json(json)
+}
+
+/// 校验后序列化为 **wire 形态**：裸 v1.1 节点 JSON（HTTP 契约 R15），不带版本信封。
+///
+/// # Errors
+///
+/// 返回 [`RuleTreeError`]：树不满足语义约束（含不支持的版本）。
+pub fn serialize_wire_rule_tree(tree: &RuleTree) -> Result<String, RuleTreeError> {
+    let mut issues = Vec::new();
+    inspect_tree(tree, &mut issues);
+    if !issues.is_empty() {
+        return Err(RuleTreeError::new(issues));
+    }
+    serde_json::to_string(&tree.to_wire()).map_err(|error| {
         RuleTreeError::new(vec![RuleIssue::new(
             "",
             RuleIssueCode::InvalidShape,
@@ -546,8 +588,30 @@ fn inspect_field_leaf(leaf: &FieldLeaf, path: &Path, issues: &mut Vec<RuleIssue>
                     RuleIssueCode::ValueTypeMismatch,
                     format!("操作符 {} {message}", leaf.op),
                 );
+            } else if leaf.op == RuleOperator::LastNDays && !last_n_days_in_range(value) {
+                push_issue(
+                    issues,
+                    &value_path,
+                    RuleIssueCode::ValueTypeMismatch,
+                    format!(
+                        "操作符 last_n_days 需要 {RULE_LAST_N_DAYS_MIN}..={RULE_LAST_N_DAYS_MAX} 的整数"
+                    ),
+                );
             }
         }
+    }
+}
+
+/// C3：`last_n_days` 的 N 是 `1..=3650` 的整数；AST 是唯一校验边界。
+fn last_n_days_in_range(value: &RuleValue) -> bool {
+    match value {
+        RuleValue::Number(number) => number
+            .as_u64()
+            .is_some_and(|count| (RULE_LAST_N_DAYS_MIN..=RULE_LAST_N_DAYS_MAX).contains(&count)),
+        RuleValue::String(_)
+        | RuleValue::Bool(_)
+        | RuleValue::StringList(_)
+        | RuleValue::DateRange(_) => false,
     }
 }
 
@@ -996,5 +1060,97 @@ mod tests {
         let tree = parse_rule_tree_json(r#"{"kind":"field","field":"subject","op":"exists"}"#)
             .expect("text parses");
         assert_eq!(tree.depth(), 0);
+    }
+
+    #[test]
+    fn storage_round_trip_keeps_the_envelope() {
+        let bare = json!({
+            "kind": "and",
+            "children": [
+                leaf("subject", "contains", Some(json!("x"))),
+                {"kind": "semantic", "expr": "正文在催进度"}
+            ]
+        });
+        let tree = parse(&bare).expect("wire tree");
+        let stored = serialize_rule_tree(&tree).expect("storage serializes");
+        assert!(stored.starts_with(r#"{"version":1,"root":"#), "{stored}");
+        assert_eq!(
+            parse_rule_tree_json(&stored).expect("storage reloads"),
+            tree
+        );
+        let via_serde: RuleTree = serde_json::from_str(&stored).expect("storage serde read path");
+        assert_eq!(via_serde, tree);
+        // storage and wire are different shapes by design
+        assert_ne!(
+            stored,
+            serialize_wire_rule_tree(&tree).expect("wire serializes")
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_is_the_bare_v1_1_node() {
+        let bare = json!({
+            "kind": "not",
+            "child": {
+                "kind": "field",
+                "field": "date",
+                "op": "between",
+                "value": {"from": "2026-11-01", "to": "2026-11-30"},
+                "which": "received"
+            }
+        });
+        let tree = parse(&bare).expect("wire tree");
+        let wire = serialize_wire_rule_tree(&tree).expect("wire serializes");
+        let expected = r#"{"kind":"not","child":{"kind":"field","field":"date","op":"between","value":{"from":"2026-11-01","to":"2026-11-30"},"which":"received"}}"#;
+        assert_eq!(wire, expected);
+        assert_eq!(
+            serde_json::to_string(&tree.to_wire()).expect("wire node"),
+            wire
+        );
+        let reparsed = from_wire_json(&wire).expect("wire reparses");
+        assert_eq!(reparsed, tree);
+        assert_eq!(RuleTree::from_wire(tree.to_wire()), tree);
+        assert_eq!(reparsed.version, RULE_AST_VERSION);
+    }
+
+    #[test]
+    fn wire_input_accepts_a_versioned_envelope_but_output_is_bare() {
+        let root = json!({"kind": "semantic", "expr": "催办"});
+        let envelope = json!({"version": 1, "root": root});
+        let tree = parse(&envelope).expect("envelope input");
+        assert_eq!(tree.version, 1);
+        let text = serde_json::to_string(&envelope).expect("envelope text");
+        assert_eq!(from_wire_json(&text).expect("envelope text parses"), tree);
+        let via_serde: RuleTree = serde_json::from_value(envelope).expect("lenient serde");
+        assert_eq!(via_serde, tree);
+        assert_eq!(
+            serialize_wire_rule_tree(&tree).expect("wire"),
+            r#"{"kind":"semantic","expr":"催办"}"#
+        );
+    }
+
+    #[test]
+    fn last_n_days_is_an_integer_in_the_c3_range() {
+        for count in [1, 3650] {
+            parse(&leaf("date", "last_n_days", Some(json!(count))))
+                .expect("in-range count is valid");
+        }
+        for count in [0, 3651, 1_000_000, -1] {
+            let error = parse(&leaf("date", "last_n_days", Some(json!(count))))
+                .expect_err("out-of-range count");
+            assert_eq!(
+                codes(&error),
+                vec![RuleIssueCode::ValueTypeMismatch],
+                "{count}"
+            );
+            assert_eq!(error.issues()[0].path, "value");
+        }
+        let error =
+            parse(&leaf("date", "last_n_days", Some(json!(3.5)))).expect_err("fractional count");
+        assert_eq!(codes(&error), vec![RuleIssueCode::ValueTypeMismatch]);
+        assert_eq!(
+            error.issues()[0].message,
+            "操作符 last_n_days 需要 1..=3650 的整数"
+        );
     }
 }

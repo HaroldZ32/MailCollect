@@ -8,9 +8,10 @@ use core::fmt;
 use std::collections::HashSet;
 
 pub use mc_shared::rules::{
-    AndNode, DateBasis, DateRange, FieldLeaf, NotNode, OrNode, RULE_AST_VERSION, RULE_MAX_DEPTH,
-    RuleField, RuleFieldKind, RuleIssue, RuleIssueCode, RuleNode, RuleOperator, RuleTree,
-    RuleValue, RuleValueKind, SemanticLeaf,
+    AndNode, DateBasis, DateRange, FieldLeaf, NotNode, OrNode, RULE_AST_VERSION,
+    RULE_LAST_N_DAYS_MAX, RULE_LAST_N_DAYS_MIN, RULE_MAX_DEPTH, RuleField, RuleFieldKind,
+    RuleIssue, RuleIssueCode, RuleNode, RuleOperator, RuleTree, RuleValue, RuleValueKind,
+    SemanticLeaf,
 };
 
 /// 从树根出发的一段路径，与校验 issue 的 `path` 同形。

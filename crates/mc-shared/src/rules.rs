@@ -31,6 +31,12 @@ pub const RULE_MAX_DEPTH: u8 = 8;
 /// 当前 AST 文档版本。词汇表扩展时**只升版本，不改表结构**。
 pub const RULE_AST_VERSION: u16 = 1;
 
+/// `last_n_days` 允许的 N 下界（含）：需求 C3 二、运算符冻结为 1..=3650。
+pub const RULE_LAST_N_DAYS_MIN: u64 = 1;
+
+/// `last_n_days` 允许的 N 上界（含）：需求 C3 二、运算符冻结为 1..=3650。
+pub const RULE_LAST_N_DAYS_MAX: u64 = 3650;
+
 /// 生成一个 wire 枚举：serde 名称、`Display` 与 `from_wire` 全部来自同一张表，
 /// 因此 JSON 名称与错误消息永远不会漂移。
 macro_rules! wire_enum {
@@ -456,11 +462,17 @@ impl RuleNode {
     }
 }
 
-/// 版本化的条件树文档。
+/// 版本化的条件树文档 —— **存储专用形态**。
 ///
-/// 序列化永远带版本（`{ "version": 1, "root": { .. } }`）。反序列化同时接受
-/// 冻结 v1.1 的裸节点（`{ "kind": .. }`，按 [`RULE_AST_VERSION`] 解释），因为
-/// `docs/rust/API_CONTRACT.md` 的 `tree` 字段仍以 v1.1 节点形态为准。
+/// - 存储形态（DB 的 tree JSON / seed 哈希）永远带版本：
+///   `{ "version": 1, "root": { .. } }`，因此 M2 扩展只升版本、不需要 DB 迁移。
+/// - HTTP wire 形态是**裸 v1.1 节点** [`RuleNode`]（`docs/rust/API_CONTRACT.md`
+///   R15：`Rule.tree` / `CreateRuleInput.tree` / `UpdateRuleInput.tree` 都是
+///   `RuleNode`）；服务端在存取边界用 [`RuleTree::to_wire`] /
+///   [`RuleTree::from_wire`] 转换，不要把本类型直接放到 wire 上。
+///
+/// 反序列化刻意宽松：同时接受存储信封与裸 v1.1 节点（裸节点按
+/// [`RULE_AST_VERSION`] 解释），让存储读取路径与旧数据都能解析。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleTree {
     /// AST 文档版本，见 [`RULE_AST_VERSION`]。
@@ -495,6 +507,24 @@ impl RuleTree {
     /// 以当前 AST 版本构造文档。
     #[must_use]
     pub fn new(root: RuleNode) -> Self {
+        Self {
+            version: RULE_AST_VERSION,
+            root,
+        }
+    }
+
+    /// Wire 形态：裸 v1.1 节点（HTTP 响应/输入，见 API 契约 R15）。
+    #[must_use]
+    pub fn to_wire(&self) -> RuleNode {
+        self.root.clone()
+    }
+
+    /// 从裸 v1.1 节点构造当前版本的文档（HTTP 输入 / 存储读取）。
+    ///
+    /// 这是 [`RuleTree::to_wire`] 的逆操作；裸节点上的非法内容留给
+    /// `mc_rules::parse` 的类型化校验处理。
+    #[must_use]
+    pub fn from_wire(root: RuleNode) -> Self {
         Self {
             version: RULE_AST_VERSION,
             root,
@@ -769,5 +799,35 @@ mod tests {
         .expect("a future document still deserializes; validation rejects it later");
         assert_eq!(future.version, 2);
         assert_eq!(future.root, semantic);
+    }
+
+    #[test]
+    fn storage_view_is_the_envelope_and_wire_view_is_the_bare_node() {
+        let node = RuleNode::Field(FieldLeaf {
+            field: RuleField::Subject,
+            op: RuleOperator::Contains,
+            value: Some(RuleValue::String("x".to_owned())),
+            which: None,
+        });
+        let tree = RuleTree::from_wire(node.clone());
+        assert_eq!(tree.version, RULE_AST_VERSION);
+        assert_eq!(tree.to_wire(), node);
+        assert_eq!(RuleTree::from_wire(tree.to_wire()), tree);
+
+        // Storage JSON keeps the version envelope; the HTTP wire form is the
+        // bare v1.1 node (API contract R15).
+        let stored = serde_json::to_value(&tree).expect("storage serializes");
+        assert_eq!(
+            stored,
+            serde_json::json!({
+                "version": 1,
+                "root": {"kind": "field", "field": "subject", "op": "contains", "value": "x"}
+            })
+        );
+        let wire = serde_json::to_value(tree.to_wire()).expect("wire serializes");
+        assert_eq!(
+            wire,
+            serde_json::json!({"kind": "field", "field": "subject", "op": "contains", "value": "x"})
+        );
     }
 }

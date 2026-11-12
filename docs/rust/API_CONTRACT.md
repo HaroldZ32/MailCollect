@@ -46,7 +46,7 @@
 | Base URL | `http://127.0.0.1:<port>` |
 | 路径前缀 | `/api`（常量 `API_PREFIX`） |
 | 绑定 | 仅回环地址；不启用 TLS（本机信任边界） |
-| 端口 | 由 `server-core` 启动时确定（配置或随机）；客户端经营地握手（环境/CLI/启动输出）获得，不属于 HTTP 契约 |
+| 端口 | 由 `server-core` 启动时确定（配置或随机）；客户端经本地握手（环境/CLI/启动输出）获得，不属于 HTTP 契约 |
 | 编码 | JSON 一律 UTF-8；请求/响应 `Content-Type: application/json` |
 | 版本 | 无 URL 版本段；契约破坏性变更必须升本文档版本并记录在 §10 |
 
@@ -194,7 +194,7 @@ M1 只有两个分页/增量端点：
 ## 2. 端点索引（一行一个端点）
 
 约定：`Bearer` 表示按 §1.3 鉴权；`—` 表示无请求体；“错误”列只列**该端点特有**的错误，
-通用 401（除 health 外）与 404（路径不存在）不再重复。
+通用 401（除 health 外）与 404（路径不存在）不再重复。“AC”列省略 `AC-` 前缀。
 
 ### 2.1 基础
 
@@ -247,7 +247,7 @@ M1 只有两个分页/增量端点：
 | 30 | PATCH | `/api/tasks/:id` | `UpdateTaskInput` | 200 | `{task: Task}` | 400 字段非法；404 待办不存在 | M1-17 |
 | 31 | POST | `/api/tasks/bulk` | `BulkDecisionInput` | 200 | `{items: Task[]}` | 400 字段非法 | M1-17 |
 | 32 | POST | `/api/sync` | `SyncRequest` | 200 | `SyncResponse` | 404 账号不存在 | M1-02/03/04 |
-| 33 | POST | `/api/extract` | `ExtractRequest`（可空，见 §6.3） | 200 | `{ok: true}` | — | M1-02/16 |
+| 33 | POST | `/api/extract` | `ExtractRequest`（可空，见 §6.5） | 200 | `{ok: true}` | — | M1-02/16 |
 | 34 | GET | `/api/sync/changes?since=&limit=` | 查询参数 | 200 | `SyncChangesResponse` | — | M1-21 |
 
 ### 2.5 分类与规则
@@ -278,7 +278,7 @@ M1 只有两个分页/增量端点：
 | 51 | POST | `/api/outbox` | `{accountId, message}` | 200 | `{item: OutboxItem}` | 400 字段非法；404 账号不存在 | M1-02/09 |
 | 52 | POST | `/api/outbox/:id/retry` | — | 200 | `{item: OutboxItem}` | 400 已发送/发送中；404 条目不存在 | M1-02/09 |
 | 53 | DELETE | `/api/outbox/:id` | — | 200 | `{item: OutboxItem}`（删除前快照） | 400 发送中；404 条目不存在 | M1-02/09 |
-| 54 | POST | `/api/send` | `SendMessageInput` | 200 | `SendMessageResponse` | 400 字段非法；401 认证失败；404 账号/被回复邮件不存在；502 不可重试投递失败 | M1-02/09 |
+| 54 | POST | `/api/send` | `SendMessageInput` | 200 | `SendMessageResponse` | 400 字段非法；401 适配器认证失败；404 账号/被回复邮件不存在；502 不可重试投递失败 | M1-02/09 |
 
 ### 2.7 SSE
 
@@ -704,7 +704,7 @@ interface RawEmail {
   sentAt: string;                 // UTC Z（服务端规范化）
   bodyText: string;               // 纯文本；已剥离引文/签名
   hasAttachments: boolean;
-  headers: Record<string, string>; // 允许管道的头部（小写键优先）
+  headers: Record<string, string>; // 仅管道允许的头部；键名大小写由解析器决定，按不区分大小写读取
   createdAt: string;
 }
 
@@ -800,7 +800,7 @@ interface MoveMessageInput { folder: string; }
 
 ### 5.9 已读/移动/删除的状态一致性（冻结）
 
-- 服务器成功、本地失败：不可能（本地写失败返回 500，且服务器已变更）——客户端下次同步收敛。
+- 服务器成功、本地写失败：返回 500（极少见，SQLite 写失败）；客户端下次同步收敛。
 - 服务器失败、本地不写：保证 UI 不会显示服务器未接受的状态（除 `warning` 降级路径）。
 - 所有路径更新都会写 `change_log`（同步缝）。
 
@@ -1261,7 +1261,7 @@ data: <单行紧凑 JSON>
 | 事件 | `data` 形状 | 语义 | 终态 |
 |---|---|---|---|
 | `ready` | `{}` | 流已建立；首帧，无 `id` | — |
-| `sync` | `SyncProgress` | 账号同步进度 | `phase="done"\|"error"` 为该轮终态 |
+| `sync` | `SyncProgress` | 账号同步进度 | `done` 是正常终态；`error` 可能是范围失败（非终态，见 §9.3） |
 | `task` | `Task` | 任务新建/更新 | 每任务可多次，最后一次状态为准 |
 | `email` | `{id, accountId, subject}` | 新邮件落库（M1 可选，见 §10 D9） | — |
 | `extract` | `{done, total}` | 抽取批次进度；`done=total` 为结束 | 最后一次 `done=total` |
@@ -1305,15 +1305,21 @@ interface SendEventData {
 - 同一连接内业务事件的 `id.seq` MUST 严格递增；事件按服务端 publish 顺序写出。
 - 因果顺序保证（可测）：
   1. `ready` 先于任何业务事件；
-  2. **同步**：同一轮 `sync` 的 `phase` 序列为 `connect → (fetch|store)* → done|error`；
-     `fetched` / `stored` 单调不减；`done|error` 后该轮不再发 `sync`；
+  2. **同步**：同一轮 `sync` 的第一条是 `connect`，正常终态是 `done`；
+     `error` 既可能是**范围级失败**（如某个文件夹拉取失败，`message` 给出 scope，
+     同步继续并最终仍发 `done`），也可能是整轮中止的终态（不再有 `done`）；
+     `fetched` / `stored` 在同一轮内单调不减；新的一轮以新的 `connect` 开始；
   3. **抽取**：同一封邮件的 `classification`（若有）先于由它产生的 `task`；
      批次结束的 `extract` 在最后一条 `task` 之后；`done` 单调不减；
   4. **重算**：`recompute.done` 单调不减；`finished:true` 前会先发该 job 的
      `classification` 事件（若有标签变化）；`finished:true` 恰好一次；
-  5. **发送**：同一 `outboxId` 的状态只能沿 `queued → sending → sent|failed`
-     或 `queued → sent|failed` 前进，绝不回退；终态只出现一次；
-     在线直发成功可能只发 `sent`（没有 `sending`）；
+  5. **发送**：同一 `outboxId` 的事件按投递尝试组织：
+     - 在线直发成功可能只发 `sent`（没有 `sending`）；
+     - 队列路径先发 `queued`，每次尝试以 `sending` 开始，以 `sent` 或 `failed` 结束；
+     - 可重试的 `failed` **不是终态**：退避后允许再次 `sending`（同一 id 可出现
+       `sending → failed → sending → …`）；`failed` 只表示该次尝试失败；
+     - `sent` 是唯一严格终态：一旦发出，该 `outboxId` 不再有事件；
+     - UI 必须把 `failed` 当作“可重试/可手动重试”，不能当成最终结果；
   6. **设备码登录**：`device-code`（0..n 次）先于该次登录的 `device-login`；
      `device-login` 每次登录 POST 恰好一次；
   7. `task` / `classification` / `send` / `recompute` 之间允许多账号、多作业交错；
@@ -1547,6 +1553,7 @@ interface SendEventData {
 ### 13.2 路由与错误形状
 
 - [ ] 未知 `/api/*` 路径和方法 → 404 `not_found` 信封；
+- [ ] 已废弃的 `GET /api/emails`、`GET /api/emails/:id` → 404（§10 D1）；
 - [ ] 畸形 JSON → 400 `invalid_input`（不 500）；
 - [ ] 各类 400/404/409/502 的响应体严格等于 `{error:{code,message}}`；
 - [ ] `verify`/`discover`/`autodiscover` 的业务失败是 200/400 + `{ok,detail}` 本体；
@@ -1582,7 +1589,8 @@ interface SendEventData {
 - [ ] 空闲 15s 内收到 heartbeat 注释行（测试可用缩短的注入时钟）；
 - [ ] 断线后带 `Last-Event-ID` 重连 → 按序重放缺失事件；
 - [ ] 旧/非法 id → `resync`，且之后事件 id 继续递增；
-- [ ] 同一 outboxId 的 `send` 状态不回退、终态一次；
+- [ ] 同一 outboxId：`sent` 后不再有事件；可重试 `failed` 后允许再次 `sending`；
+- [ ] 首次 `sync` 是 `connect`；正常终态 `done`；范围级 `error` 后仍能收到 `done`；
 - [ ] 抽取/重算的因果顺序（classification → task / finished）；
 - [ ] SSE `data` 不含 secret 子串。
 

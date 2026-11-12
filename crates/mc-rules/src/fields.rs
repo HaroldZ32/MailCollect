@@ -21,7 +21,7 @@
 //! | `folder` | the folder path |
 //! | `account` | the account display name, falling back to its id |
 //! | `to.count` / `cc.count` | the number of non-empty addresses |
-//! | `recipient.count` | the number of distinct addresses across To and Cc |
+//! | `recipient.count` | the number of distinct addresses in To ∪ Cc |
 //! | `iAmInTo` | whether one of the user's own addresses is in To |
 //! | `from.isNoReply` | whether the sender's local part is a bot marker |
 //!
@@ -31,12 +31,16 @@
 //! `NOT(missing leaf)` is true in the tree layer — the leaf does not lie about
 //! absence). An invalid date counts as missing, never as "today".
 //!
-//! `recipient.count` counts **distinct** addresses across To and Cc; the
-//! frozen v1.1 reference implementation summed the two lists without
-//! de-duplicating. The shared contract (`packages/shared/src/rules.ts`, the
-//! canonical field notes) specifies the de-duplicated count, so this port
-//! follows the contract and reports the reference deviation instead of
-//! silently copying it.
+//! `recipient.count` is **To ∪ Cc, deduplicated**: the address is compared
+//! case-insensitively after [`crate::normalize::normalize_address`], so the
+//! same person addressed in both To and Cc counts once (display-name spelling
+//! and letter case do not matter). Two distinct addresses count 2. This is the
+//! frozen contract (`packages/shared/src/rules.ts`): a person addressed twice
+//! is still one recipient, and user-facing "recipient count >= N" thresholds
+//! must not fire on an accident of addressing. The v1.1 reference implementation
+//! summed the two lists without de-duplicating; that is a recorded, deliberate
+//! deviation (captain ruling, API contract §10 D-list), not a behaviour this
+//! port copies.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -594,6 +598,26 @@ mod tests {
             "To + Cc is three distinct addresses"
         );
 
+        // The same address in To and Cc is ONE recipient (To ∪ Cc).
+        let mut shared = email();
+        shared.to = vec!["me@example.com".to_owned()];
+        shared.cc = vec!["ME@example.com".to_owned()];
+        assert_eq!(
+            extract(RuleField::RecipientCount, None, &shared, &context()).numbers(),
+            [1.0],
+            "one address in both lists counts once, case-insensitively"
+        );
+
+        // Distinct addresses are counted normally.
+        let mut two_distinct = email();
+        two_distinct.to = vec!["alice@example.com".to_owned()];
+        two_distinct.cc = vec!["bob@example.com".to_owned()];
+        assert_eq!(
+            extract(RuleField::RecipientCount, None, &two_distinct, &context()).numbers(),
+            [2.0]
+        );
+
+        // Display-name-only duplicates fold to the normalised address.
         let mut overlapping = email();
         overlapping.cc = vec![
             "Me <ME@example.com>".to_owned(),
@@ -602,7 +626,7 @@ mod tests {
         assert_eq!(
             extract(RuleField::RecipientCount, None, &overlapping, &context()).numbers(),
             [3.0],
-            "an address in both To and Cc counts once"
+            "Me <ME@example.com> folds onto me@example.com from To"
         );
 
         let mut empty = email();

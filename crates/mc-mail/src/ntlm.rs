@@ -1,0 +1,1 @@
+//! NTLM authentication handshake support.

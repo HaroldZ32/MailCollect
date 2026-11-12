@@ -1,0 +1,1 @@
+//! Spam/report actions widget.

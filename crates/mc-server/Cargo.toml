@@ -1,0 +1,22 @@
+[package]
+name = "mc-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mc-shared.workspace = true
+mc-store.workspace = true
+mc-mail.workspace = true
+mc-llm.workspace = true
+mc-rules.workspace = true
+mc-pipeline.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+futures.workspace = true
+uuid.workspace = true
+chrono.workspace = true

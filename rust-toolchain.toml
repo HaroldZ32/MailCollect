@@ -1,0 +1,11 @@
+# Rust 1.99.0 is the frozen compiler for M1-M3.
+#
+# This host installs `stable` at exactly 1.99.0 (rustc 1.99.0 b940084d7) while
+# the separately-installed `1.99.0` rustup toolchain is missing its cargo and
+# clippy binaries and $RUSTUP_HOME is read-only, so pinning the channel by name
+# would stop every `cargo` gate before it compiles. The version is therefore
+# pinned through `stable` plus the workspace `rust-version = "1.99"`.
+[toolchain]
+channel = "stable"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

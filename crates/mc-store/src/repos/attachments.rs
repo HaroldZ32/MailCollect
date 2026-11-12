@@ -1,0 +1,1 @@
+//! Attachments metadata repository.

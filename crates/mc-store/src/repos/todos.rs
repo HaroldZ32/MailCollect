@@ -956,7 +956,9 @@ mod tests {
         assert_eq!(log(&db).len(), before + 1, "one row, one change_log entry");
 
         let dismissed = db
-            .transaction(|tx| decide_bulk(tx, std::slice::from_ref(&first.id), BulkDecision::Dismiss))
+            .transaction(|tx| {
+                decide_bulk(tx, std::slice::from_ref(&first.id), BulkDecision::Dismiss)
+            })
             .expect("dismiss");
         assert_eq!(dismissed[0].status, TaskStatus::Dismissed);
         let counts = db.read(counts).expect("counts");

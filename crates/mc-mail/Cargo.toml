@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 mc-shared.workspace = true
+ammonia.workspace = true
 mail-parser.workspace = true
 mail-builder.workspace = true
 async-imap.workspace = true

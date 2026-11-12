@@ -156,7 +156,11 @@ pub(crate) fn connect(
             let tls = tls.ok_or_else(|| {
                 MailError::not_configured("IMAP TLS", "没有可用的 TLS 客户端配置")
             })?;
-            Ok(ImapIo::Tls(Box::new(tls_stream(socket, &config.host, tls)?)))
+            Ok(ImapIo::Tls(Box::new(tls_stream(
+                socket,
+                &config.host,
+                tls,
+            )?)))
         }
         super::config::ImapSecurity::StartTls | super::config::ImapSecurity::Plain => {
             Ok(ImapIo::Plain(socket))
@@ -171,7 +175,9 @@ pub(crate) fn upgrade_starttls(
     tls: &Arc<ClientConfig>,
 ) -> Result<ImapIo, MailError> {
     let ImapIo::Plain(socket) = io else {
-        return Err(MailError::protocol("【IMAP STARTTLS】连接已经是 TLS，不能再次升级"));
+        return Err(MailError::protocol(
+            "【IMAP STARTTLS】连接已经是 TLS，不能再次升级",
+        ));
     };
     Ok(ImapIo::Tls(Box::new(tls_stream(socket, host, tls)?)))
 }

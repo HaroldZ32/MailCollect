@@ -257,15 +257,17 @@ fn serve(
         thread::sleep(Duration::from_secs(3));
         return;
     }
+    // A STARTTLS server starts in the clear and upgrades after the command;
+    // only a non-STARTTLS plan speaks TLS from the first byte.
     match &plan.tls {
-        Some(config) => {
+        Some(config) if !plan.starttls => {
             let Ok(connection) = ServerConnection::new(Arc::clone(config)) else {
                 return;
             };
-            let mut conn = Conn::Tls(StreamOwned::new(connection, stream));
+            let mut conn = Conn::Tls(Box::new(StreamOwned::new(connection, stream)));
             session(&mut conn, plan, commands, folders);
         }
-        None => {
+        _ => {
             let mut conn = Conn::Plain(stream);
             session(&mut conn, plan, commands, folders);
         }
@@ -311,21 +313,32 @@ fn session(
                 let upgraded = std::mem::replace(conn, Conn::Closed);
                 match upgraded.into_tcp() {
                     Some(stream) => {
-                        let Ok(connection) =
-                            ServerConnection::new(Arc::clone(plan.tls.as_ref().expect("tls config")))
-                        else {
+                        let Ok(connection) = ServerConnection::new(Arc::clone(
+                            plan.tls.as_ref().expect("tls config"),
+                        )) else {
                             return;
                         };
-                        *conn = Conn::Tls(StreamOwned::new(connection, stream));
+                        *conn = Conn::Tls(Box::new(StreamOwned::new(connection, stream)));
                         Ok(())
                     }
                     None => write_line(conn, &format!("{tag} NO already TLS")),
                 }
             }
             "LIST" => list(conn, folders, tag),
+            "CREATE" => create(conn, folders, &args, tag),
+            "RENAME" => rename(conn, folders, &args, tag),
+            "DELETE" => delete_folder(conn, folders, &args, tag),
             "SELECT" => select(conn, folders, &args, &mut selected, tag),
             "STATUS" => status(conn, folders, &args, tag),
-            "UID" => uid_command(conn, plan, folders, selected.as_deref(), tag, &args, commands),
+            "UID" => uid_command(
+                conn,
+                plan,
+                folders,
+                selected.as_deref(),
+                tag,
+                &args,
+                commands,
+            ),
             "APPEND" => append(conn, folders, &args, &mut buffer, tag),
             "IDLE" => idle(conn, plan, tag),
             "NOOP" => write_line(conn, &format!("{tag} OK NOOP completed")),
@@ -350,7 +363,10 @@ fn login(conn: &mut Conn, plan: &FakePlan, tag: &str, args: &str) -> std::io::Re
     }
     match &plan.reject_login_detail {
         Some(detail) => write_line(conn, &format!("{tag} NO [AUTHENTICATIONFAILED] {detail}")),
-        None => write_line(conn, &format!("{tag} NO [AUTHENTICATIONFAILED] invalid credentials")),
+        None => write_line(
+            conn,
+            &format!("{tag} NO [AUTHENTICATIONFAILED] invalid credentials"),
+        ),
     }
 }
 
@@ -394,7 +410,12 @@ fn select(
         folder
             .messages
             .iter()
-            .filter(|message| !message.flags.iter().any(|flag| flag.eq_ignore_ascii_case("\\Seen")))
+            .filter(|message| {
+                !message
+                    .flags
+                    .iter()
+                    .any(|flag| flag.eq_ignore_ascii_case("\\Seen"))
+            })
             .count(),
         folder.uid_validity,
         folder.next_uid,
@@ -402,16 +423,79 @@ fn select(
     drop(folders);
     write_line(conn, &format!("* {exists} EXISTS"))?;
     write_line(conn, &format!("* {unseen} RECENT"))?;
-    write_line(conn, "* FLAGS (\\Seen \\Flagged \\Deleted \\Answered \\Draft)")?;
+    write_line(
+        conn,
+        "* FLAGS (\\Seen \\Flagged \\Deleted \\Answered \\Draft)",
+    )?;
     write_line(
         conn,
         "* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted \\Answered \\Draft \\*)] permanent",
     )?;
     write_line(conn, &format!("* OK [UIDVALIDITY {validity}] UIDs valid"))?;
-    write_line(conn, &format!("* OK [UIDNEXT {next_uid}] predicted next UID"))?;
+    write_line(
+        conn,
+        &format!("* OK [UIDNEXT {next_uid}] predicted next UID"),
+    )?;
     write_line(conn, &format!("{tag} OK [READ-WRITE] SELECT completed"))?;
     *selected = Some(name);
     Ok(())
+}
+
+fn create(
+    conn: &mut Conn,
+    folders: &Mutex<BTreeMap<String, FakeFolder>>,
+    args: &str,
+    tag: &str,
+) -> std::io::Result<()> {
+    let name = tokens(args).into_iter().next().unwrap_or_default();
+    if name.is_empty() {
+        return write_line(conn, &format!("{tag} BAD CREATE without mailbox"));
+    }
+    let mut folders = folders.lock().expect("folders lock");
+    if folders.contains_key(&name) {
+        return write_line(conn, &format!("{tag} NO [ALREADYEXISTS] mailbox exists"));
+    }
+    folders.insert(name.clone(), FakeFolder::new(&name, None, 1));
+    drop(folders);
+    write_line(conn, &format!("{tag} OK CREATE completed"))
+}
+
+fn rename(
+    conn: &mut Conn,
+    folders: &Mutex<BTreeMap<String, FakeFolder>>,
+    args: &str,
+    tag: &str,
+) -> std::io::Result<()> {
+    let values = tokens(args);
+    let Some(from) = values.first().cloned() else {
+        return write_line(conn, &format!("{tag} BAD RENAME without mailbox"));
+    };
+    let Some(to) = values.get(1).cloned() else {
+        return write_line(conn, &format!("{tag} BAD RENAME without target"));
+    };
+    let mut folders = folders.lock().expect("folders lock");
+    let Some(mut folder) = folders.remove(&from) else {
+        return write_line(conn, &format!("{tag} NO [NONEXISTENT] no such mailbox"));
+    };
+    folder.name = to.clone();
+    folders.insert(to, folder);
+    drop(folders);
+    write_line(conn, &format!("{tag} OK RENAME completed"))
+}
+
+fn delete_folder(
+    conn: &mut Conn,
+    folders: &Mutex<BTreeMap<String, FakeFolder>>,
+    args: &str,
+    tag: &str,
+) -> std::io::Result<()> {
+    let name = tokens(args).into_iter().next().unwrap_or_default();
+    let mut folders = folders.lock().expect("folders lock");
+    if folders.remove(&name).is_none() {
+        return write_line(conn, &format!("{tag} NO [NONEXISTENT] no such mailbox"));
+    }
+    drop(folders);
+    write_line(conn, &format!("{tag} OK DELETE completed"))
 }
 
 fn status(
@@ -429,7 +513,12 @@ fn status(
     let unread = folder
         .messages
         .iter()
-        .filter(|message| !message.flags.iter().any(|flag| flag.eq_ignore_ascii_case("\\Seen")))
+        .filter(|message| {
+            !message
+                .flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("\\Seen"))
+        })
         .count();
     let messages = folder.messages.len();
     drop(folders);
@@ -476,7 +565,10 @@ fn search(
 ) -> std::io::Result<()> {
     let values = tokens(args);
     let mut index = 0;
-    if values.get(index).is_some_and(|value| value.eq_ignore_ascii_case("CHARSET")) {
+    if values
+        .get(index)
+        .is_some_and(|value| value.eq_ignore_ascii_case("CHARSET"))
+    {
         index += 2;
     }
     let mut uid_range: Option<(u32, Option<u32>)> = None;
@@ -511,7 +603,12 @@ fn search(
         {
             continue;
         }
-        if unseen && message.flags.iter().any(|flag| flag.eq_ignore_ascii_case("\\Seen")) {
+        if unseen
+            && message
+                .flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("\\Seen"))
+        {
             continue;
         }
         let raw = String::from_utf8_lossy(&message.body).to_ascii_lowercase();
@@ -586,7 +683,11 @@ fn store(
 ) -> std::io::Result<()> {
     let values = tokens(args);
     let set = values.first().cloned().unwrap_or_default();
-    let operation = values.get(1).cloned().unwrap_or_default().to_ascii_uppercase();
+    let operation = values
+        .get(1)
+        .cloned()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
     let flag_text = values.get(2).cloned().unwrap_or_default();
     let add = operation.starts_with('+');
     let range = parse_set(&set);
@@ -604,11 +705,17 @@ fn store(
                 continue;
             }
             if add {
-                if !message.flags.iter().any(|held| held.eq_ignore_ascii_case(&flag)) {
+                if !message
+                    .flags
+                    .iter()
+                    .any(|held| held.eq_ignore_ascii_case(&flag))
+                {
                     message.flags.push(flag);
                 }
             } else {
-                message.flags.retain(|held| !held.eq_ignore_ascii_case(&flag));
+                message
+                    .flags
+                    .retain(|held| !held.eq_ignore_ascii_case(&flag));
             }
         }
     }
@@ -650,7 +757,9 @@ fn copy_move(
         }
     }
     if remove && let Some(source) = folders.get_mut(folder_name) {
-        source.messages.retain(|message| !uid_in_set(message.uid, &range));
+        source
+            .messages
+            .retain(|message| !uid_in_set(message.uid, &range));
     }
     drop(folders);
     write_line(conn, &format!("{tag} OK completed"))
@@ -664,18 +773,19 @@ fn expunge(
     tag: &str,
 ) -> std::io::Result<()> {
     let values = tokens(args);
-    let range = values
-        .first()
-        .map_or(SetRange::All, |set| parse_set(set));
+    let range = values.first().map_or(SetRange::All, |set| parse_set(set));
     let mut folders = folders.lock().expect("folders lock");
     let Some(folder) = folders.get_mut(folder_name) else {
         return write_line(conn, &format!("{tag} NO no such mailbox"));
     };
     let before = folder.messages.len();
     if matches!(range, SetRange::All) {
-        folder
-            .messages
-            .retain(|message| !message.flags.iter().any(|flag| flag.eq_ignore_ascii_case("\\Deleted")));
+        folder.messages.retain(|message| {
+            !message
+                .flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("\\Deleted"))
+        });
     } else {
         folder
             .messages
@@ -730,13 +840,11 @@ fn idle(conn: &mut Conn, plan: &FakePlan, tag: &str) -> std::io::Result<()> {
     }
     write_line(conn, "+ idling")?;
     let started = Instant::now();
-    let mut notified = false;
     let mut buffer = Vec::new();
     if plan.exists_on_idle {
         // The notification is queued before the read blocks: the client must
         // see it while it is in the IDLE window, not only at the next poll.
         std::thread::sleep(Duration::from_millis(100));
-        notified = true;
         write_line(conn, "* 1 EXISTS")?;
     }
     // Wait for DONE.
@@ -759,7 +867,7 @@ fn idle(conn: &mut Conn, plan: &FakePlan, tag: &str) -> std::io::Result<()> {
 /// The connection, plain or TLS.
 enum Conn {
     Plain(TcpStream),
-    Tls(StreamOwned<ServerConnection, TcpStream>),
+    Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
     /// Placeholder left behind while a connection is upgraded; never read.
     Closed,
 }
@@ -804,7 +912,11 @@ impl Write for Conn {
 
 /// Fill `out` from the connection's already-buffered bytes first, then the
 /// socket; a literal may arrive in the same packet as its command line.
-fn read_exact_buffered(conn: &mut Conn, buffer: &mut Vec<u8>, out: &mut [u8]) -> std::io::Result<()> {
+fn read_exact_buffered(
+    conn: &mut Conn,
+    buffer: &mut Vec<u8>,
+    out: &mut [u8],
+) -> std::io::Result<()> {
     let take = buffer.len().min(out.len());
     out[..take].copy_from_slice(&buffer[..take]);
     buffer.drain(..take);

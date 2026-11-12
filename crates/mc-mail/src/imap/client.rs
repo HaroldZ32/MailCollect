@@ -56,11 +56,7 @@ pub(crate) fn run<'a, T: Send + 'static>(
                     Ok(value) => return Ok(value),
                     Err(error) if error.retryable() && attempt < config.retries => {
                         attempt += 1;
-                        tracing::debug!(
-                            operation,
-                            attempt,
-                            "IMAP 可重试失败，按退避重连"
-                        );
+                        tracing::debug!(operation, attempt, "IMAP 可重试失败，按退避重连");
                         std::thread::sleep(config.backoff_for(attempt));
                     }
                     Err(error) => return Err(redact_password(error, &password)),
@@ -84,9 +80,8 @@ fn open_session(
 ) -> Result<ImapSession, MailError> {
     let io = transport::connect(config, tls)?;
     let mut client = async_imap::Client::new(io);
-    let greeting = futures::executor::block_on(client.read_response()).map_err(|error| {
-        transport::io_error(operation, &config.endpoint(), &error)
-    })?;
+    let greeting = futures::executor::block_on(client.read_response())
+        .map_err(|error| transport::io_error(operation, &config.endpoint(), &error))?;
     let Some(greeting) = greeting else {
         return Err(MailError::network(format!(
             "【{operation}】服务器没有发送 IMAP 问候语（{}）",
@@ -131,18 +126,19 @@ pub(crate) fn map_error(
         Error::ConnectionLost => MailError::network(format!(
             "【{operation}】IMAP 服务器断开了连接（{endpoint}）"
         )),
-        Error::Bad(text) if auth_phase => {
-            MailError::auth(format!("【{operation}】登录被服务器拒绝（{endpoint}）：{text}"))
-        }
-        Error::No(text) if auth_phase => {
-            MailError::auth(format!("【{operation}】登录被服务器拒绝（{endpoint}）：{text}"))
-        }
-        Error::Bad(text) => {
-            MailError::protocol(format!("【{operation}】服务器拒绝该命令（{endpoint}）：{text}"))
-        }
-        Error::No(text) => {
-            MailError::unsupported(operation, format!("服务器不支持该操作（{endpoint}）：{text}"))
-        }
+        Error::Bad(text) if auth_phase => MailError::auth(format!(
+            "【{operation}】登录被服务器拒绝（{endpoint}）：{text}"
+        )),
+        Error::No(text) if auth_phase => MailError::auth(format!(
+            "【{operation}】登录被服务器拒绝（{endpoint}）：{text}"
+        )),
+        Error::Bad(text) => MailError::protocol(format!(
+            "【{operation}】服务器拒绝该命令（{endpoint}）：{text}"
+        )),
+        Error::No(text) => MailError::unsupported(
+            operation,
+            format!("服务器不支持该操作（{endpoint}）：{text}"),
+        ),
         Error::Parse(parse) => MailError::protocol(format!(
             "【{operation}】无法解析服务器响应（{endpoint}）：{parse}"
         )),

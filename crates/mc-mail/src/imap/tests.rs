@@ -18,11 +18,11 @@ use crate::types::{
     MessageRef, SendRequest, SyncCursor, WatchCallback,
 };
 
+use super::ImapSource;
 use super::fake::{
     FIXTURE_CA_PEM, FIXTURE_OTHER_CA_PEM, FakeFolder, FakeImap, FakePlan, tls_server_config,
     write_ca,
 };
-use super::ImapSource;
 
 /// A minimal well-formed message.
 fn message(subject: &str, extra: &str) -> Vec<u8> {
@@ -81,7 +81,11 @@ fn source(server: &FakeImap) -> ImapSource {
 async fn verify_reports_the_login_and_server_capabilities() {
     let server = FakeImap::start(FakePlan::with_folders(vec![folder("INBOX", None, 7)]));
     let outcome = source(&server).verify().await.expect("verify");
-    assert!(outcome.detail.contains("已登录 me@example.com"), "{}", outcome.detail);
+    assert!(
+        outcome.detail.contains("已登录 me@example.com"),
+        "{}",
+        outcome.detail
+    );
     let server_text = outcome.server.expect("server identity");
     for capability in ["IMAP4rev1", "IDLE", "MOVE", "UIDPLUS"] {
         assert!(server_text.contains(capability), "{server_text}");
@@ -135,16 +139,16 @@ async fn first_fetch_returns_every_message_and_a_uidvalidity_cursor() {
     assert_eq!(result.emails[0].uid, "1");
     assert_eq!(result.emails[1].uid, "2");
     assert_eq!(result.emails[1].message_id, "two@example.com");
-    assert_eq!(
-        result.cursor.as_ref().map(SyncCursor::as_str),
-        Some("7:2")
-    );
+    assert_eq!(result.cursor.as_ref().map(SyncCursor::as_str), Some("7:2"));
     assert!(!result.has_more);
     assert_eq!(result.received_at_by_uid.len(), 2);
     let arrival = result.received_at_by_uid["2"];
     assert_eq!(arrival.format("%Y-%m-%d").to_string(), "2026-11-12");
     let commands = server.commands();
-    assert!(commands.iter().any(|line| line.contains("UID SEARCH ALL")), "{commands:?}");
+    assert!(
+        commands.iter().any(|line| line.contains("UID SEARCH ALL")),
+        "{commands:?}"
+    );
     assert!(
         commands.iter().any(|line| line.contains("BODY.PEEK[]")),
         "拉取必须使用 BODY.PEEK[]，不能设置 \\Seen：{commands:?}"
@@ -186,13 +190,19 @@ async fn a_uidvalidity_change_restarts_the_cursor() {
         })
         .await
         .expect("second fetch");
-    assert_eq!(second.emails.len(), 2, "UIDVALIDITY 变了就必须重新同步，不能跳信");
+    assert_eq!(
+        second.emails.len(),
+        2,
+        "UIDVALIDITY 变了就必须重新同步，不能跳信"
+    );
     assert_eq!(second.cursor.as_ref().map(SyncCursor::as_str), Some("8:2"));
 }
 
 #[tokio::test]
 async fn the_limit_is_honest_and_has_more_drives_the_next_pass() {
-    let server = FakeImap::start(FakePlan::with_folders(vec![inbox_with(&["one", "two", "three"])]));
+    let server = FakeImap::start(FakePlan::with_folders(vec![inbox_with(&[
+        "one", "two", "three",
+    ])]));
     let first = source(&server)
         .fetch(FetchOptions {
             limit: Some(2),
@@ -226,10 +236,12 @@ async fn fetch_folder_selects_the_named_mailbox() {
         .await
         .expect("fetch folder");
     assert_eq!(result.emails.len(), 1);
-    assert!(server
-        .commands()
-        .iter()
-        .any(|line| line.contains("SELECT") && line.contains("Archive")));
+    assert!(
+        server
+            .commands()
+            .iter()
+            .any(|line| line.contains("SELECT") && line.contains("Archive"))
+    );
 }
 
 #[tokio::test]
@@ -245,7 +257,12 @@ async fn get_message_reports_read_state_without_marking_seen() {
         .expect("message 1");
     assert!(!unread.is_read);
     assert_eq!(unread.folder_id.as_deref(), Some("INBOX"));
-    assert_eq!(unread.received_at.map(|at| at.format("%Y-%m-%d").to_string()), Some("2026-11-12".to_owned()));
+    assert_eq!(
+        unread
+            .received_at
+            .map(|at| at.format("%Y-%m-%d").to_string()),
+        Some("2026-11-12".to_owned())
+    );
     assert!(unread.text.contains("body of unread"));
 
     let read = source(&server)
@@ -263,8 +280,7 @@ async fn get_message_reports_read_state_without_marking_seen() {
 
 #[tokio::test]
 async fn attachment_bytes_are_decoded_from_the_fetched_message() {
-    let with_attachment = format!(
-        "From: ann@example.com\r\n\
+    let with_attachment = "From: ann@example.com\r\n\
 To: me@example.com\r\n\
 Subject: with file\r\n\
 Date: Tue, 10 Nov 2026 09:30:00 +0800\r\n\
@@ -282,10 +298,9 @@ Content-Disposition: attachment; filename=\"a.pdf\"\r\n\
 Content-Transfer-Encoding: base64\r\n\
 \r\n\
 JVBERi0=\r\n\
---b1--\r\n"
-    );
+--b1--\r\n";
     let mut inbox = folder("INBOX", None, 7);
-    inbox.push(with_attachment.into_bytes(), &[]);
+    inbox.push(with_attachment.as_bytes().to_vec(), &[]);
     let server = FakeImap::start(FakePlan::with_folders(vec![inbox]));
 
     let body = source(&server)
@@ -346,7 +361,12 @@ async fn move_uses_the_move_capability_when_the_server_has_it() {
         .expect("move");
     assert_eq!(server.len("INBOX"), 0);
     assert_eq!(server.len("Archive"), 2, "占位件 + 移入件");
-    assert!(server.commands().iter().any(|line| line.contains("UID MOVE")));
+    assert!(
+        server
+            .commands()
+            .iter()
+            .any(|line| line.contains("UID MOVE"))
+    );
 }
 
 #[tokio::test]
@@ -364,8 +384,14 @@ async fn move_falls_back_to_copy_and_uid_expunge_without_move() {
     assert_eq!(server.len("INBOX"), 0);
     assert_eq!(server.len("Archive"), 1);
     let commands = server.commands();
-    assert!(commands.iter().any(|line| line.contains("UID COPY")), "{commands:?}");
-    assert!(commands.iter().any(|line| line.contains("UID EXPUNGE")), "{commands:?}");
+    assert!(
+        commands.iter().any(|line| line.contains("UID COPY")),
+        "{commands:?}"
+    );
+    assert!(
+        commands.iter().any(|line| line.contains("UID EXPUNGE")),
+        "{commands:?}"
+    );
 }
 
 #[tokio::test]
@@ -396,7 +422,12 @@ async fn permanent_delete_expunges_the_uid() {
         .await
         .expect("permanent delete");
     assert_eq!(server.len("INBOX"), 1);
-    assert!(server.commands().iter().any(|line| line.contains("UID EXPUNGE")));
+    assert!(
+        server
+            .commands()
+            .iter()
+            .any(|line| line.contains("UID EXPUNGE"))
+    );
 }
 
 #[tokio::test]
@@ -517,14 +548,15 @@ async fn implicit_tls_is_verified_against_the_configured_ca() {
     let ca = write_ca("trusted", FIXTURE_CA_PEM);
     let account = account(
         &server,
-        &[
-            ("tls", "true"),
-            ("caFile", ca.to_str().expect("utf8 path")),
-        ],
+        &[("tls", "true"), ("caFile", ca.to_str().expect("utf8 path"))],
     );
     let source = ImapSource::new(account).expect("source");
     let outcome = source.verify().await.expect("tls verify");
-    assert!(outcome.detail.contains("implicit-tls"), "{}", outcome.detail);
+    assert!(
+        outcome.detail.contains("implicit-tls"),
+        "{}",
+        outcome.detail
+    );
 }
 
 #[tokio::test]
@@ -535,10 +567,7 @@ async fn tls_rejects_an_untrusted_ca() {
     let ca = write_ca("other", FIXTURE_OTHER_CA_PEM);
     let account = account(
         &server,
-        &[
-            ("tls", "true"),
-            ("caFile", ca.to_str().expect("utf8 path")),
-        ],
+        &[("tls", "true"), ("caFile", ca.to_str().expect("utf8 path"))],
     );
     let source = ImapSource::new(account).expect("source");
     let error = source.verify().await.expect_err("wrong CA must fail");
@@ -576,6 +605,44 @@ async fn starttls_upgrades_the_connection_before_login() {
         .position(|line| line.contains("LOGIN"))
         .expect("LOGIN must be sent");
     assert!(starttls < login, "STARTTLS 必须在 LOGIN 之前：{commands:?}");
+}
+
+#[tokio::test]
+async fn folder_operations_create_rename_and_delete() {
+    let server = FakeImap::start(FakePlan::with_folders(vec![inbox_with(&["one"])]));
+    let source = source(&server);
+
+    source.create_folder("Projects").await.expect("create");
+    assert!(
+        server
+            .commands()
+            .iter()
+            .any(|line| line.contains("CREATE") && line.contains("Projects"))
+    );
+
+    source
+        .create_folder("Projects")
+        .await
+        .expect_err("duplicate create must fail");
+
+    source
+        .rename_folder("Projects", "Projects 2026")
+        .await
+        .expect("rename");
+    assert!(
+        server
+            .commands()
+            .iter()
+            .any(|line| line.contains("RENAME") && line.contains("Projects"))
+    );
+
+    source.delete_folder("Projects 2026").await.expect("delete");
+    assert!(
+        server
+            .commands()
+            .iter()
+            .any(|line| line.contains("DELETE") && line.contains("Projects 2026"))
+    );
 }
 
 #[tokio::test]

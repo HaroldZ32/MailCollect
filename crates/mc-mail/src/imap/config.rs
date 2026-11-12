@@ -217,7 +217,9 @@ impl ImapConfig {
     /// Delay before reconnect attempt `attempt` (1-based).
     #[must_use]
     pub fn backoff_for(&self, attempt: u32) -> Duration {
-        let factor = 1_u32.checked_shl(attempt.saturating_sub(1)).unwrap_or(u32::MAX);
+        let factor = 1_u32
+            .checked_shl(attempt.saturating_sub(1))
+            .unwrap_or(u32::MAX);
         self.backoff.saturating_mul(factor).min(MAX_BACKOFF)
     }
 }
@@ -245,8 +247,8 @@ mod tests {
 
     #[test]
     fn implicit_tls_is_the_default() {
-        let config = ImapConfig::from_account(&account(&[("host", "imap.example.com")]))
-            .expect("config");
+        let config =
+            ImapConfig::from_account(&account(&[("host", "imap.example.com")])).expect("config");
         assert_eq!(config.port, IMAP_PORT_IMPLICIT_TLS);
         assert_eq!(config.security, ImapSecurity::Implicit);
         assert_eq!(config.user, "me@example.com");
@@ -266,11 +268,9 @@ mod tests {
 
         // A bare port keeps the implicit-TLS default: the port number alone
         // must not change how the session starts.
-        let implicit = ImapConfig::from_account(&account(&[
-            ("host", "imap.example.com"),
-            ("port", "143"),
-        ]))
-        .expect("config");
+        let implicit =
+            ImapConfig::from_account(&account(&[("host", "imap.example.com"), ("port", "143")]))
+                .expect("config");
         assert_eq!(implicit.security, ImapSecurity::Implicit);
     }
 
@@ -284,11 +284,9 @@ mod tests {
         .expect("config");
         assert_eq!(starttls.security, ImapSecurity::StartTls);
 
-        let plain = ImapConfig::from_account(&account(&[
-            ("host", "imap.example.com"),
-            ("tls", "false"),
-        ]))
-        .expect("config");
+        let plain =
+            ImapConfig::from_account(&account(&[("host", "imap.example.com"), ("tls", "false")]))
+                .expect("config");
         assert_eq!(plain.security, ImapSecurity::Plain);
     }
 
@@ -338,8 +336,8 @@ mod tests {
 
     #[test]
     fn config_debug_never_contains_a_secret() {
-        let config = ImapConfig::from_account(&account(&[("host", "imap.example.com")]))
-            .expect("config");
+        let config =
+            ImapConfig::from_account(&account(&[("host", "imap.example.com")])).expect("config");
         assert!(!format!("{config:?}").contains("hunter2"));
     }
 }

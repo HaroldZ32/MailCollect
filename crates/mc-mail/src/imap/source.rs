@@ -33,7 +33,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use async_imap::types::{NameAttribute, Fetch};
+use async_imap::types::{Fetch, NameAttribute};
 use futures::TryStreamExt;
 use rustls::ClientConfig;
 
@@ -116,6 +116,53 @@ impl ImapSource {
         &self.config
     }
 
+    /// Create a mailbox (RFC 3501 `CREATE`).
+    ///
+    /// `MailSource` is frozen and has no folder-mutation ports, so these three
+    /// operations live on the concrete adapter; a caller that needs them holds
+    /// `ImapSource`, not `dyn MailSource`.
+    pub fn create_folder(&self, path: &str) -> MailFuture<'_, ()> {
+        let config = self.config.clone();
+        let path = path.to_owned();
+        self.run("IMAP 创建文件夹", move |session| {
+            futures::executor::block_on(async {
+                session
+                    .create(&path)
+                    .await
+                    .map_err(|error| client::map_error(&config, "IMAP 创建文件夹", &error, false))
+            })
+        })
+    }
+
+    /// Rename a mailbox (RFC 3501 `RENAME`).
+    pub fn rename_folder(&self, from: &str, to: &str) -> MailFuture<'_, ()> {
+        let config = self.config.clone();
+        let from = from.to_owned();
+        let to = to.to_owned();
+        self.run("IMAP 重命名文件夹", move |session| {
+            futures::executor::block_on(async {
+                session
+                    .rename(&from, &to)
+                    .await
+                    .map_err(|error| client::map_error(&config, "IMAP 重命名文件夹", &error, false))
+            })
+        })
+    }
+
+    /// Delete a mailbox (RFC 3501 `DELETE`).
+    pub fn delete_folder(&self, path: &str) -> MailFuture<'_, ()> {
+        let config = self.config.clone();
+        let path = path.to_owned();
+        self.run("IMAP 删除文件夹", move |session| {
+            futures::executor::block_on(async {
+                session
+                    .delete(&path)
+                    .await
+                    .map_err(|error| client::map_error(&config, "IMAP 删除文件夹", &error, false))
+            })
+        })
+    }
+
     /// Run one operation on a fresh session, with reconnect/backoff.
     fn run<T: Send + 'static>(
         &self,
@@ -176,9 +223,7 @@ impl MailSource for ImapSource {
     fn fetch<'a>(&'a self, options: FetchOptions) -> MailFuture<'a, FetchResult> {
         let config = self.config.clone();
         let account_id = self.account_id.clone();
-        let folder = options
-            .folder_id
-            .unwrap_or_else(|| IMAP_INBOX.to_owned());
+        let folder = options.folder_id.unwrap_or_else(|| IMAP_INBOX.to_owned());
         let limit = options
             .limit
             .unwrap_or(self.config.fetch_limit)
@@ -215,9 +260,12 @@ impl MailSource for ImapSource {
                         .collect::<Vec<_>>()
                         .join(",");
                     let mut stream =
-                        session.uid_fetch(&set, FETCH_QUERY).await.map_err(|error| {
-                            client::map_error(&config, "IMAP 拉取邮件", &error, false)
-                        })?;
+                        session
+                            .uid_fetch(&set, FETCH_QUERY)
+                            .await
+                            .map_err(|error| {
+                                client::map_error(&config, "IMAP 拉取邮件", &error, false)
+                            })?;
                     while let Some(item) = stream.try_next().await.map_err(|error| {
                         client::map_error(&config, "IMAP 读取邮件", &error, false)
                     })? {
@@ -295,18 +343,17 @@ impl MailSource for ImapSource {
     /// Read one message: both bodies and attachment metadata.
     fn get_message<'a>(&'a self, reference: MessageRef) -> MailFuture<'a, MessageBody> {
         let config = self.config.clone();
-        let folder = reference
-            .folder_id
-            .unwrap_or_else(|| IMAP_INBOX.to_owned());
+        let folder = reference.folder_id.unwrap_or_else(|| IMAP_INBOX.to_owned());
         let uid = match parse_uid(&reference.id) {
             Ok(uid) => uid,
             Err(error) => return Box::pin(async move { Err(error) }),
         };
         self.run("IMAP 读取邮件", move |session| {
             futures::executor::block_on(async {
-                session.select(&folder).await.map_err(|error| {
-                    client::map_error(&config, "IMAP 读取邮件", &error, false)
-                })?;
+                session
+                    .select(&folder)
+                    .await
+                    .map_err(|error| client::map_error(&config, "IMAP 读取邮件", &error, false))?;
                 let item = fetch_one(session, &config, uid, "IMAP 读取邮件").await?;
                 let read = item.flags().any(decode::is_read);
                 let arrival = item.internal_date();
@@ -326,9 +373,7 @@ impl MailSource for ImapSource {
         attachment_id: &str,
     ) -> MailFuture<'a, AttachmentData> {
         let config = self.config.clone();
-        let folder = reference
-            .folder_id
-            .unwrap_or_else(|| IMAP_INBOX.to_owned());
+        let folder = reference.folder_id.unwrap_or_else(|| IMAP_INBOX.to_owned());
         let uid = match parse_uid(&reference.id) {
             Ok(uid) => uid,
             Err(error) => return Box::pin(async move { Err(error) }),
@@ -381,9 +426,12 @@ impl MailSource for ImapSource {
                     operations.push(flag_op(flagged, "\\Flagged"));
                 }
                 for operation in operations {
-                    let mut stream = session.uid_store(uid.to_string(), &operation).await.map_err(
-                        |error| client::map_error(&config, "IMAP 修改旗标", &error, false),
-                    )?;
+                    let mut stream = session
+                        .uid_store(uid.to_string(), &operation)
+                        .await
+                        .map_err(|error| {
+                            client::map_error(&config, "IMAP 修改旗标", &error, false)
+                        })?;
                     while stream
                         .try_next()
                         .await
@@ -477,9 +525,10 @@ impl MailSource for ImapSource {
                     .select(&folder)
                     .await
                     .map_err(|error| client::map_error(&config, "IMAP 搜索邮件", &error, false))?;
-                let found = session.uid_search(&criteria).await.map_err(|error| {
-                    client::map_error(&config, "IMAP 搜索邮件", &error, false)
-                })?;
+                let found = session
+                    .uid_search(&criteria)
+                    .await
+                    .map_err(|error| client::map_error(&config, "IMAP 搜索邮件", &error, false))?;
                 let mut uids: Vec<u32> = found.into_iter().collect();
                 uids.sort_unstable();
                 uids.truncate(limit);
@@ -595,7 +644,8 @@ async fn fetch_one(
             break;
         }
     }
-    found.ok_or_else(|| MailError::protocol(format!("【{operation}】服务器上没有 UID {uid} 的邮件")))
+    found
+        .ok_or_else(|| MailError::protocol(format!("【{operation}】服务器上没有 UID {uid} 的邮件")))
 }
 
 /// Move one UID, preferring `MOVE` and falling back to the RFC 6851 sequence.
@@ -711,11 +761,17 @@ async fn find_role(
         .await
         .map_err(|error| client::map_error(config, "IMAP 列出文件夹", &error, false))?;
     let mut found = None;
+    // The whole stream is drained: stopping at the first match would leave the
+    // tagged completion in the socket and the NEXT command would read it as its
+    // own answer.
     while let Some(name) = names
         .try_next()
         .await
         .map_err(|error| client::map_error(config, "IMAP 列出文件夹", &error, false))?
     {
+        if found.is_some() {
+            continue;
+        }
         if has_attribute(name.attributes(), |attribute| {
             matches!(attribute, NameAttribute::NoSelect)
         }) {
@@ -723,7 +779,6 @@ async fn find_role(
         }
         if role_of(name.attributes(), name.name()) == wanted {
             found = Some(name.name().to_owned());
-            break;
         }
     }
     Ok(found)
@@ -813,9 +868,13 @@ fn role_of(attributes: &[NameAttribute<'_>], path: &str) -> FolderRole {
         .to_ascii_lowercase();
     match segment.as_str() {
         "inbox" => FolderRole::Inbox,
-        "sent" | "sent items" | "sent messages" | "已发送" | "已发送邮件" => FolderRole::Sent,
+        "sent" | "sent items" | "sent messages" | "已发送" | "已发送邮件" => {
+            FolderRole::Sent
+        }
         "drafts" | "draft" | "草稿" | "草稿箱" => FolderRole::Drafts,
-        "trash" | "deleted" | "deleted items" | "已删除" | "已删除邮件" => FolderRole::Trash,
+        "trash" | "deleted" | "deleted items" | "已删除" | "已删除邮件" => {
+            FolderRole::Trash
+        }
         "archive" | "archives" | "archive folders" | "归档" => FolderRole::Archive,
         "junk" | "spam" | "junk email" | "垃圾邮件" | "垃圾箱" => FolderRole::Junk,
         _ => FolderRole::Other,
@@ -824,10 +883,7 @@ fn role_of(attributes: &[NameAttribute<'_>], path: &str) -> FolderRole {
 
 /// Display name of a mailbox path (the last hierarchy segment).
 fn display_name(path: &str) -> String {
-    path.rsplit(['/', '.'])
-        .next()
-        .unwrap_or(path)
-        .to_owned()
+    path.rsplit(['/', '.']).next().unwrap_or(path).to_owned()
 }
 
 /// Build the `UID SEARCH` criteria from the neutral query.
@@ -898,13 +954,19 @@ mod tests {
 
     #[test]
     fn role_prefers_special_use_then_the_path() {
-        assert_eq!(role_of(&[NameAttribute::Sent], "Anything"), FolderRole::Sent);
+        assert_eq!(
+            role_of(&[NameAttribute::Sent], "Anything"),
+            FolderRole::Sent
+        );
         assert_eq!(role_of(&[], "INBOX"), FolderRole::Inbox);
         assert_eq!(role_of(&[], "Archive"), FolderRole::Archive);
         assert_eq!(role_of(&[], "Archive/2026"), FolderRole::Other);
         assert_eq!(role_of(&[], "INBOX.Trash"), FolderRole::Trash);
         assert_eq!(role_of(&[], "已发送邮件"), FolderRole::Sent);
-        assert_eq!(role_of(&[NameAttribute::All], "All Mail"), FolderRole::Other);
+        assert_eq!(
+            role_of(&[NameAttribute::All], "All Mail"),
+            FolderRole::Other
+        );
     }
 
     #[test]

@@ -104,7 +104,9 @@ pub(crate) fn attachment_at(
     let index = attachment_index(attachment_id)?;
     let parsed = parse(raw, &uid.to_string())?;
     let attachment = parsed.attachments.get(index).ok_or_else(|| {
-        MailError::protocol(format!("【IMAP 取附件】这封邮件（UID {uid}，{folder_id}）没有序号 {index} 的附件"))
+        MailError::protocol(format!(
+            "【IMAP 取附件】这封邮件（UID {uid}，{folder_id}）没有序号 {index} 的附件"
+        ))
     })?;
     Ok(AttachmentData {
         info: attachment_info(index, attachment),
@@ -233,7 +235,11 @@ hello there\r\n";
     fn attachment_index_errors_are_typed() {
         for bad in ["", "x", "-1", "1.5"] {
             let error = attachment_index(bad).expect_err("bad id");
-            assert_eq!(error.code(), crate::errors::MailErrorCode::Protocol, "{bad:?}");
+            assert_eq!(
+                error.code(),
+                crate::errors::MailErrorCode::Protocol,
+                "{bad:?}"
+            );
         }
     }
 

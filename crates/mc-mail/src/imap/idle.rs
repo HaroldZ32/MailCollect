@@ -52,12 +52,19 @@ pub(crate) async fn supports_idle(
     tls: Option<Arc<ClientConfig>>,
 ) -> Result<bool, MailError> {
     let config_for_job = config.clone();
-    super::client::run(config, password, tls, "IMAP IDLE 能力检查", move |session| {
-        let capabilities = futures::executor::block_on(session.capabilities()).map_err(|error| {
-            super::client::map_error(&config_for_job, "IMAP IDLE 能力检查", &error, false)
-        })?;
-        Ok(capabilities.has_str("IDLE"))
-    })
+    super::client::run(
+        config,
+        password,
+        tls,
+        "IMAP IDLE 能力检查",
+        move |session| {
+            let capabilities =
+                futures::executor::block_on(session.capabilities()).map_err(|error| {
+                    super::client::map_error(&config_for_job, "IMAP IDLE 能力检查", &error, false)
+                })?;
+            Ok(capabilities.has_str("IDLE"))
+        },
+    )
     .await
 }
 
@@ -346,7 +353,8 @@ fn is_timeout(error: &io::Error) -> bool {
 }
 
 fn is_ok(line: &str) -> bool {
-    line.split_whitespace().any(|token| token.eq_ignore_ascii_case("OK"))
+    line.split_whitespace()
+        .any(|token| token.eq_ignore_ascii_case("OK"))
 }
 
 fn is_tagged(line: &str, tag: &str) -> bool {

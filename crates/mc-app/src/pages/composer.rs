@@ -46,7 +46,6 @@ use mc_shared::events::SendEventData;
 use serde::Deserialize;
 
 use crate::net::{ApiClient, path_segment};
-use crate::pages::settings::Notice;
 use crate::theme::{self, Severity};
 
 /// How long the composer waits after the last keystroke before autosaving.
@@ -240,6 +239,38 @@ impl Autosave {
     }
 }
 
+/// A user-facing outcome line (composer-local so this page depends on no other
+/// page's types — the shell may wrap either).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// Neutral information.
+    Info(String),
+    /// A write landed.
+    Success(String),
+    /// A write, send or read failed.
+    Error(String),
+}
+
+impl Notice {
+    /// The badge severity for the line.
+    #[must_use]
+    pub const fn severity(&self) -> Severity {
+        match self {
+            Self::Info(_) => Severity::Info,
+            Self::Success(_) => Severity::Success,
+            Self::Error(_) => Severity::Danger,
+        }
+    }
+
+    /// The line itself.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Info(text) | Self::Success(text) | Self::Error(text) => text,
+        }
+    }
+}
+
 /// The sending account as a `pick_list` option.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountChoice(pub AccountView);
@@ -343,6 +374,9 @@ pub struct ComposerPage {
     accounts: Vec<AccountView>,
     account_id: Option<String>,
     to: String,
+    /// `to` was prefilled from the replied-to sender and may be cleared as a
+    /// self-address once the account list is known.
+    auto_to: bool,
     cc: String,
     bcc: String,
     show_cc: bool,
@@ -374,6 +408,7 @@ impl ComposerPage {
             accounts: Vec::new(),
             account_id: None,
             to: String::new(),
+            auto_to: false,
             cc: String::new(),
             bcc: String::new(),
             show_cc: false,
@@ -406,6 +441,9 @@ impl ComposerPage {
         page.mode = ComposeMode::Reply;
         page.reply_to_email_id = Some(source.email_id.clone());
         page.subject = prefixed_subject("Re", &source.subject);
+        // Thunderbird-style prefill: replying addresses the original sender.
+        page.to = source.from.clone();
+        page.auto_to = true;
         let text = reply_body(source);
         page.last_body = text.clone();
         page.body = text_editor::Content::with_text(&text);
@@ -479,6 +517,7 @@ impl ComposerPage {
                         .or_else(|| self.accounts.first())
                         .map(|account| account.id.clone());
                 }
+                self.drop_self_recipient();
             }
             Message::AccountsLoaded(Err(error)) => self.fail(error),
             Message::SettingsLoaded(Ok(response)) => {
@@ -489,12 +528,14 @@ impl ComposerPage {
             Message::SettingsLoaded(Err(error)) => self.fail(error),
             Message::AccountSelected(choice) => {
                 self.account_id = Some(choice.0.id);
+                self.drop_self_recipient();
                 return self.edited();
             }
             Message::ShowCcToggled => self.show_cc = !self.show_cc,
             Message::ShowBccToggled => self.show_bcc = !self.show_bcc,
             Message::ToChanged(value) => {
                 self.to = value;
+                self.auto_to = false;
                 return self.edited();
             }
             Message::CcChanged(value) => {
@@ -616,6 +657,14 @@ impl ComposerPage {
     #[must_use]
     pub fn account_id(&self) -> Option<&str> {
         self.account_id.as_deref()
+    }
+
+    /// Replaces the `To` line (address book pick, shell prefill) and schedules
+    /// the draft autosave.
+    pub fn set_to(&mut self, to: impl Into<String>) -> Task<Message> {
+        self.to = to.into();
+        self.auto_to = false;
+        self.edited()
     }
 
     /// The application-supplied focus for the first recipient field.
@@ -832,6 +881,32 @@ impl ComposerPage {
 
     fn fail(&mut self, message: String) {
         self.notice = Some(Notice::Error(message));
+    }
+
+    /// Clears the reply prefill when the message came from the sending account
+    /// itself (`from` name may be anything; only the address decides).
+    fn drop_self_recipient(&mut self) {
+        if !self.auto_to {
+            return;
+        }
+        let Some(account_id) = self.account_id.as_deref() else {
+            return;
+        };
+        let Some(account) = self
+            .accounts
+            .iter()
+            .find(|account| account.id == account_id)
+        else {
+            return;
+        };
+        if self
+            .to
+            .to_ascii_lowercase()
+            .contains(&account.email.to_ascii_lowercase())
+        {
+            self.to.clear();
+            self.auto_to = false;
+        }
     }
 
     fn has_content(&self) -> bool {
@@ -1312,14 +1387,46 @@ fn retry_target(item: &OutboxItem) -> Option<Message> {
         .then(|| Message::OutboxRetry(item.id.clone()))
 }
 
-/// Splits a comma/semicolon/whitespace separated recipient field.
+/// Splits a recipient field on `,` / `;` / line breaks.
+///
+/// Whitespace is NOT a separator: `张三 <zhang@example.com>` is one recipient,
+/// and a quoted display name may contain a comma (`"Doe, John" <j@x.com>`).
 #[must_use]
 pub fn split_recipients(raw: &str) -> Vec<String> {
-    raw.split(|character: char| character == ',' || character == ';' || character.is_whitespace())
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(str::to_owned)
-        .collect()
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for character in raw.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if quoted => {
+                current.push(character);
+                escaped = true;
+            }
+            '"' => {
+                quoted = !quoted;
+                current.push(character);
+            }
+            ',' | ';' | '\n' | '\r' if !quoted => push_trimmed(&mut parts, &mut current),
+            _ => current.push(character),
+        }
+    }
+    push_trimmed(&mut parts, &mut current);
+    parts
+}
+
+/// Pushes the trimmed value of `current` when it is not empty, then clears it.
+fn push_trimmed(parts: &mut Vec<String>, current: &mut String) {
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_owned());
+    }
+    current.clear();
 }
 
 /// Send-side validation (§8.1): at least one recipient, each containing `@`.
@@ -1474,6 +1581,15 @@ pub fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// The rejection line for an attachment over [`MAX_ATTACHMENT_BYTES`].
+fn oversize_attachment(size: u64) -> String {
+    format!(
+        "附件 {} 超过上限 {}。",
+        format_size(size),
+        format_size(MAX_ATTACHMENT_BYTES)
+    )
+}
+
 /// A best-effort MIME type from the file name (`application/octet-stream`).
 #[must_use]
 pub fn mime_for_path(filename: &str) -> &'static str {
@@ -1602,16 +1718,21 @@ async fn retry_outbox(client: ApiClient, id: String) -> Result<OutboxEnvelope, S
 }
 
 async fn read_attachment(path: String) -> Result<AttachmentPayload, String> {
+    // Stat first: a multi-GB path must be rejected without allocating it.
+    let size = tokio::fs::metadata(&path)
+        .await
+        .map_err(|error| format!("无法读取 {path}：{error}"))?
+        .len();
+    if size > MAX_ATTACHMENT_BYTES {
+        return Err(oversize_attachment(size));
+    }
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|error| format!("无法读取 {path}：{error}"))?;
+    // The file may have grown between the stat and the read; keep the bound.
     let size = bytes.len() as u64;
     if size > MAX_ATTACHMENT_BYTES {
-        return Err(format!(
-            "附件 {} 超过上限 {}。",
-            format_size(size),
-            format_size(MAX_ATTACHMENT_BYTES)
-        ));
+        return Err(oversize_attachment(size));
     }
     let filename = std::path::Path::new(&path)
         .file_name()
@@ -1685,6 +1806,73 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_prefills_the_sender_and_is_immediately_sendable() {
+        let page = ComposerPage::reply(None, "acc-1", &source());
+        assert_eq!(
+            page.outgoing().to,
+            vec!["张三 <zhang@example.com>".to_owned()]
+        );
+        assert!(
+            page.send_input().is_ok(),
+            "a reply must not need retyping To"
+        );
+    }
+
+    #[test]
+    fn a_reply_from_your_own_account_does_not_prefill_itself() {
+        let mut own = source();
+        own.from = "我 <work@example.com>".to_owned();
+        let mut page = ComposerPage::reply(None, "acc-1", &own);
+        assert_eq!(page.outgoing().to, vec!["我 <work@example.com>".to_owned()]);
+        let _ = page.update(Message::AccountsLoaded(Ok(AccountList {
+            items: vec![account("acc-1", None)],
+        })));
+        assert!(
+            page.outgoing().to.is_empty(),
+            "the account address must not be autofilled as a reply recipient"
+        );
+    }
+
+    #[test]
+    fn a_reply_to_someone_else_keeps_the_prefill_after_accounts_load() {
+        let mut page = ComposerPage::reply(None, "acc-1", &source());
+        let _ = page.update(Message::AccountsLoaded(Ok(AccountList {
+            items: vec![account("acc-1", None)],
+        })));
+        assert_eq!(
+            page.outgoing().to,
+            vec!["张三 <zhang@example.com>".to_owned()]
+        );
+        assert!(page.send_input().is_ok());
+    }
+
+    #[test]
+    fn a_forward_starts_without_recipients() {
+        let page = ComposerPage::forward(None, "acc-1", &source());
+        assert!(page.outgoing().to.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_attachment_is_rejected_before_reading_it() {
+        let dir =
+            std::env::temp_dir().join(format!("mc-composer-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("huge.bin");
+        let file = tokio::fs::File::create(&path).await.expect("sparse file");
+        file.set_len(MAX_ATTACHMENT_BYTES + 1)
+            .await
+            .expect("sparse length");
+        drop(file);
+
+        let error = read_attachment(path.to_string_lossy().into_owned())
+            .await
+            .expect_err("must reject an oversized attachment");
+        assert!(error.contains("超过上限"), "unexpected error: {error}");
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
     fn forward_keeps_the_original_header_block() {
         let page = ComposerPage::forward(None, "acc-1", &source());
         assert_eq!(page.mode(), ComposeMode::Forward);
@@ -1701,12 +1889,44 @@ mod tests {
     }
 
     #[test]
-    fn recipients_are_split_and_trimmed() {
+    fn recipients_split_on_separators_only() {
         assert_eq!(
-            split_recipients(" a@x.com, b@x.com;c@x.com\td@x.com "),
+            split_recipients(" a@x.com, b@x.com;c@x.com\n d@x.com\r\n"),
             vec!["a@x.com", "b@x.com", "c@x.com", "d@x.com"]
         );
-        assert!(split_recipients("  , ; ").is_empty());
+        assert!(split_recipients("  , ;  ").is_empty());
+    }
+
+    #[test]
+    fn display_name_recipients_are_one_recipient_and_sendable() {
+        let raw =
+            "张三 <zhang@example.com>, \"Doe, John\" <john@example.com>; 李四 <li@example.com>";
+        assert_eq!(
+            split_recipients(raw),
+            vec![
+                "张三 <zhang@example.com>",
+                "\"Doe, John\" <john@example.com>",
+                "李四 <li@example.com>",
+            ]
+        );
+        let mut page = page();
+        page.to = "张三 <zhang@example.com>".to_owned();
+        assert!(
+            page.send_input().is_ok(),
+            "a standard display-name recipient must be sendable"
+        );
+    }
+
+    #[test]
+    fn a_quoted_comma_inside_a_display_name_does_not_split() {
+        assert_eq!(
+            split_recipients("\"Doe, John\" <john@example.com>"),
+            vec!["\"Doe, John\" <john@example.com>"]
+        );
+        assert_eq!(
+            split_recipients("\"a, b, c\" <x@example.com>"),
+            vec!["\"a, b, c\" <x@example.com>"]
+        );
     }
 
     #[test]

@@ -1,8 +1,22 @@
 # MailCollect
 
-把邮箱里「需要我本人去做的事」自动抽出来：区分点名给我的待办与群发广播，
-把有时效/时段要求的事项自动排成甘特图。桌面优先，一套代码同时供 Web / Windows /
-macOS / Linux 使用，并预留云同步接口。
+MailCollect 是 Windows、macOS 和 Linux 上的本地邮件工作台。它连接 IMAP、POP3、SMTP、Microsoft Graph 和 Exchange EWS，区分点名待办与群发广播，并以时间线和甘特图安排任务。
+
+当前桌面端使用 Rust 和 iced。桌面通过经过认证的本机 HTTP/SSE 连接后台，业务状态保存在本地 SQLite。会话、目录、全局搜索和撰写均从原生窗口进入。M3 增加 OpenPGP / S/MIME、日历、主题、受限 WASM 扩展、远端搜索、打印 PDF 和档案导入导出。[M3 API](docs/rust/M3_API.md)
+
+## 构建和安装
+
+安装 Rustup 和本机编译依赖，在仓库根执行锁定构建。
+
+```bash
+cargo build --workspace --locked
+```
+
+`target/debug/mc-app` 是原生桌面，`target/debug/mc-server` 是后台。发行安装包还包含 `mailcollect` 启动器。它为自己的后台选择回环端口并在窗口关闭后回收子进程。构建、安装器和各平台的人工验证步骤见下列文档。[Rust 构建指南](docs/rust/BUILD.md) · [安装和人工验收](docs/manual-verification-rust.md)
+
+## 邮件和档案
+
+首次启动后，在「个人档案」设置本人邮箱与时区，再添加邮箱账号。应用只对配置允许的账号访问外部服务。设置中的「导入与备份」支持 mbox、vCard、ICS 和 profile ZIP。profile ZIP 恢复需要明确确认，包含个人档案、公开偏好、联系人、日历、规则和主题。邮箱与模型凭据及邮件原件不进入 profile ZIP。[归档契约](docs/rust/M3_API.md#5-高级导入导出备份ac-m3-09)
 
 ## 为什么不直接用现成的开源项目
 
@@ -19,89 +33,12 @@ macOS / Linux 使用，并预留云同步接口。
 
 没有任何一个同时满足「商用无风险 + 功能完整 + 成熟」，且 6 个项目里 0 个有甘特图。
 
-## 技术选型（许可证均已核实）
+## 历史实现
 
-- 单代码库全端：**Electron 45 + React 19 + Vite 8 + TypeScript 7**
-- 甘特图：**dhtmlx-gantt v10 Community（MIT）** — 唯一同时满足 MIT + 拖拽/缩放/依赖箭头 + iOS/Android 触控
-- 邮件：**IMAP（imapflow）/ POP3（node-pop3）/ Microsoft Graph**，零厂商审核
-- 多模型：**Vercel AI SDK 7（Apache-2.0）** + 单一 OpenAI 兼容适配器（DeepSeek / Kimi / 通义 / Claude 兼容层 / Ollama / one-api / LiteLLM 全通）
-- 存储：**node:sqlite**（零原生模块）+ 追加式 `change_log` 作为云同步缝
-
-## 结构
-
-```
-packages/shared   契约：领域类型 / LLM 输出 schema / HTTP API
-packages/core     业务：mail 适配器 / pipeline / llm port / store / sync
-apps/server       Hono HTTP+SSE，桌面与 Web 共用的唯一服务
-apps/desktop      Electron 外壳（薄窗口，不含业务）
-apps/ui           React 界面
-```
-
-## 快速开始
-
-```bash
-npm install
-npm run dev            # 浏览器里看界面（:5173，mock 数据可直接演示）
-npm run dev:server     # 只起 API（:8787）
-npm run dev:desktop    # 起完整桌面应用
-```
-
-首次启动后到「设置」填写：姓名 + 邮箱别名 + 时区，添加一个 IMAP 账号，配一个 LLM Key。
-
-## 打包与分发
-
-### 三端各自的命令
-
-```bash
-npm run dist:linux        # AppImage（Linux 本机可直接交叉，已验证）
-npm run dist:win          # NSIS 安装包——需要 Windows 或 wine，见下
-npm run dist:mac          # dmg——必须在 macOS 上打
-```
-
-### Windows 端怎么拿
-
-**路线 A：GitHub Actions（推荐，能出正经安装包）**
-
-仓库里已经放好 `.github/workflows/build.yml`：推一个 `v*` 标签，或在 Actions 页面手动
-Run workflow，三端安装包会一起构建并作为 artifact 上传。Windows 那台 runner 是原生
-Windows，NSIS 安装器不需要 wine。
-
-**路线 B：在 Linux 上出一个免安装的 zip（不需要 wine）**
-
-```bash
-npm run dist:win:portable
-# → apps/desktop/release/MailCollect-win-portable-x64.zip（解压后双击 mailcollect.exe）
-```
-
-原理：electron-builder 能在 Linux 上完成 `win-unpacked`（含 `mailcollect.exe` 与
-`resources/app.asar`），只有最后把它包成 NSIS 安装器那一步要调 `wine` 里的 `elevate.exe`。
-所以「免安装 zip」可交叉，「安装程序」不能。
-
-**路线 C：在 Windows 机器上直接打**
-
-```powershell
-git clone <repo> && cd MailCollect
-npm install
-npm run dist:win     # 产出 apps/desktop/release/MailCollect Setup 0.1.0.exe
-```
-
-### 两个已知事项
-
-- **未签名**：没有代码签名证书时，Windows 首次运行会弹 SmartScreen「未知发布者」。
-  要消除就配置 `CSC_LINK` / `CSC_KEY_PASSWORD` 两个 secret（workflow 已经接好）。
-- **图标**：目前用 Electron 默认图标。放一个 `build/icon.ico`（Windows）/
-  `build/icon.icns`（macOS）/ `build/icon.png`（Linux）到 `apps/desktop/` 即可替换。
-
-### 数据放在哪
-
-- Windows：`%APPDATA%\MailCollect\data\`（SQLite + `secret.key` + Graph token 缓存）
-- macOS：`~/Library/Application Support/MailCollect/data/`
-- Linux：`~/.config/MailCollect/data/`
+`apps/` 和 `packages/` 保留 v1.1 Electron/TypeScript 实现，供对照历史接口。Rust 桌面和安装器的测试、数据目录及迁移步骤适用上方文档。旧 `.data/` 不纳入 Rust 数据库迁移。
 
 ## 许可证
 
 本仓库采用 **GPL-3.0**（见 `LICENSE`，与 GitHub 仓库创建时选择的许可证一致）。
 
-依赖许可证均与之兼容：React / dhtmlx-gantt Community / imapflow / chrono-node 为 MIT，
-Vercel AI SDK 与 Hono 为 Apache-2.0。注意 GPL-3.0 是强著佐权：对外分发二进制时
-必须同时提供对应源码；若日后要做闭源商业版本，需要替换协议或取得全部版权人同意。
+分发二进制时提供对应源码及各依赖的适用许可。安装包同时携带内嵌 Noto Sans CJK 字体的 OFL 和归属说明。[字体许可和来源](crates/mc-app/assets/fonts/NOTICE.md)

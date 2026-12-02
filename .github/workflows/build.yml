@@ -29,7 +29,7 @@ jobs:
           persist-credentials: false
           fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
       - name: Verify release tag and version
-        if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
+        if: github.repository == 'HaroldZ32/MailCollect' && github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -58,7 +58,7 @@ jobs:
         run: cargo install cargo-deny --version '=0.22.2' --locked
       - run: cargo deny check licenses advisories
       - name: Archive matching source and checksum
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag' && github.event.created)
+        if: github.event_name == 'workflow_dispatch' || (github.repository == 'HaroldZ32/MailCollect' && github.event_name == 'push' && github.ref_type == 'tag' && github.event.created)
         run: |
           mkdir -p target/release-source
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -66,7 +66,7 @@ jobs:
           (cd target/release-source && sha256sum mailcollect-source.tar.gz > SHA256SUMS)
       - name: Save corresponding source with this run
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag' && github.event.created)
+        if: github.event_name == 'workflow_dispatch' || (github.repository == 'HaroldZ32/MailCollect' && github.event_name == 'push' && github.ref_type == 'tag' && github.event.created)
         with:
           name: MailCollect-source-${{ github.sha }}
           if-no-files-found: error
@@ -93,11 +93,14 @@ jobs:
           cmake --version
       - name: Build workspace
         run: cargo build --workspace --locked
+      - uses: ./.github/actions/crypto-runtime
+      - name: Test workspace
+        run: cargo test --workspace --locked
 
   dist:
     name: Native installer (${{ matrix.os }})
     needs: verify
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag' && github.event.created)
+    if: github.event_name == 'workflow_dispatch' || (github.repository == 'HaroldZ32/MailCollect' && github.event_name == 'push' && github.ref_type == 'tag' && github.event.created)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -123,27 +126,8 @@ jobs:
       - name: Install Debian package
         if: runner.os == 'Linux'
         run: sudo apt-get install -y ./target/installers/*.deb
-      - name: Prepare macOS smoke runtime
-        if: runner.os == 'macOS'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-        run: |
-          for formula in gnupg openssl@3; do
-            brew list --versions "$formula" >/dev/null || brew install "$formula"
-            printf '%s\n' "$(brew --prefix "$formula")/bin" >> "$GITHUB_PATH"
-          done
-      - name: Prepare Windows smoke runtime
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $git = Split-Path (Split-Path (Get-Command git.exe).Source -Parent) -Parent
-          $runtime = Join-Path $git 'usr\bin'
-          foreach ($tool in @('gpg.exe', 'gpg-agent.exe', 'gpgconf.exe', 'openssl.exe')) {
-            if (-not (Test-Path (Join-Path $runtime $tool) -PathType Leaf)) {
-              throw "Git for Windows runtime does not include $tool"
-            }
-          }
-          Add-Content -Path $env:GITHUB_PATH -Value $runtime
+      - uses: ./.github/actions/crypto-runtime
+        if: runner.os != 'Linux'
       - name: Check actual installer and run installed native service
         run: python -B packaging/installer_receipt.py target/installers
       - name: Save installer and checksums with this run
@@ -164,7 +148,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [verify, dist]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
+    if: github.repository == 'HaroldZ32/MailCollect' && github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -182,12 +166,4 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          remote_sha=$(git ls-remote --exit-code origin "$GITHUB_REF" "$GITHUB_REF^{}" |
-            awk -v ref="$GITHUB_REF" '$2 == ref {tag=$1} $2 == ref "^{}" {commit=$1} END {print commit ? commit : tag}')
-          if [[ "$remote_sha" != "$GITHUB_SHA" ]]; then
-            echo "Release tag no longer points to $GITHUB_SHA." >&2
-            exit 1
-          fi
-          gh release create "$GITHUB_REF_NAME" target/release-assets/* \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title "MailCollect $GITHUB_REF_NAME" --generate-notes
+        run: bash packaging/publish-release.sh target/release-assets

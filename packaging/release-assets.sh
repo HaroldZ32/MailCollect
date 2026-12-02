@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify and stage the four downloadable assets from the native release workflow.
+# Verify and stage the four payloads and SHA256SUMS from the native release workflow.
 set -euo pipefail
 export LC_ALL=C
 
@@ -29,7 +29,7 @@ verify_installer() (
         --arg version "$version" --arg os "$os" --arg arch "$arch" --arg target "$target" \
         --arg name "$filename" --arg sha256 "${sum%% *}" --argjson bytes "$(wc -c < "$filename")" \
         --arg container "$container" '
-        .build == $build[0] and .build.githubSha == $sha and .build.version == $version and
+        ($build | length) == 1 and .build == $build[0] and .build.githubSha == $sha and .build.version == $version and
         .build.target == $target and .build.host == $target and
         .runner.os == $os and .runner.arch == $arch and .runner.ref == $ref and
         .runner.runId == $run and .runner.event == "push" and
@@ -37,9 +37,19 @@ verify_installer() (
         .package.container == $container and
         .smoke.health == 200 and .smoke.unauthorizedProfile == 401 and .smoke.authorizedProfile == 200
     ' INSTALLER-RECEIPT.json >/dev/null || fail "$filename receipt does not match this release"
-    diff -u --strip-trailing-cr <(sort PACKAGED-INPUTS.sha256) <(
-        jq -r '.payload.files | to_entries[] | "\(.value)  \(.key)"' INSTALLER-RECEIPT.json | sort
-    ) || fail "$filename payload checksum mismatch"
+    suffix=
+    if [[ $os == Windows ]]; then
+        suffix=.exe
+    fi
+    expected_payload=$(jq -ers --arg suffix "$suffix" '
+        if length == 1 then .[0].payload.files else error("expected one installer receipt") end |
+        if type == "object" and keys == (["mailcollect", "mc-app", "mc-server"] | map(. + $suffix))
+            and all(.[]; type == "string" and length == 64 and (test("[^a-f0-9]") | not))
+        then to_entries[] | "\(.value)  \(.key)"
+        else error("expected SHA-256 digests for the launcher, desktop, and server") end
+    ' INSTALLER-RECEIPT.json | sort) || fail "$filename has an invalid payload receipt"
+    sort PACKAGED-INPUTS.sha256 | diff -u --strip-trailing-cr - <(printf '%s\n' "$expected_payload") ||
+        fail "$filename payload checksum mismatch"
     cp -- "$filename" "$release/"
 )
 

@@ -1,0 +1,28 @@
+name: Native mail crypto runtime
+description: Prepare the GnuPG and OpenSSL commands used by native tests and installer checks.
+runs:
+  using: composite
+  steps:
+    - name: Prepare macOS crypto runtime
+      if: runner.os == 'macOS'
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+      run: |
+        for formula in gnupg openssl@3; do
+          brew list --versions "$formula" >/dev/null || brew install "$formula"
+          prefix=$(brew --prefix "$formula")
+          printf '%s\n' "$prefix/bin" >> "$GITHUB_PATH"
+        done
+    - name: Prepare Windows crypto runtime
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $git = Split-Path (Split-Path (Get-Command git.exe).Source -Parent) -Parent
+        $runtime = Join-Path $git 'usr\bin'
+        foreach ($tool in @('gpg.exe', 'gpg-agent.exe', 'gpgconf.exe', 'openssl.exe')) {
+          if (-not (Test-Path (Join-Path $runtime $tool) -PathType Leaf)) {
+            throw "Git for Windows runtime does not include $tool"
+          }
+        }
+        Add-Content -Path $env:GITHUB_PATH -Value $runtime

@@ -41,7 +41,9 @@ GitHub Actions 的 `Native installers` 支持在签收分支上手动触发，�
 
 将 `release/*` 或 `hotfix/*` 合入 `main` 后，由有标签推送权限的维护者在该提交新建并推送 `vX.Y.Z`。标签数字须与 `Cargo.toml` 的工作区版本及实际打包版本一致，并使用未发布的版本号。安装器当前的 `0.1.0` 已被历史标签 `v0.1.0` 占用。首次 Rust 正式发行需在发布分支上另行确定新版本，保留既有标签和 Release。
 
-工作流通过 Linux 检查、三平台原生安装验证与同一提交的源码归档后创建 GitHub Release。Release 包含 Linux x64 `.deb`、Windows x64 NSIS `.exe`、macOS Apple Silicon `.dmg`、`mailcollect-source.tar.gz` 和覆盖四项资产的 `SHA256SUMS`。下载后在同一目录运行 `sha256sum -c SHA256SUMS`。本机构建和安装收据保存在该次运行的 Artifacts，安装包无发行者签名或 macOS 公证。PR、分支推送和手动运行均只在 Actions 内交付检查结果或工件。
+`HaroldZ32/MailCollect` 的新版本标签通过 Linux 检查、三平台原生安装验证与同一提交的源码归档后，工作流在草稿中组装 GitHub Release。Release 包含 Linux x64 `.deb`、Windows x64 NSIS `.exe`、macOS Apple Silicon `.dmg`、`mailcollect-source.tar.gz` 和覆盖四项资产的 `SHA256SUMS`。下载后在同一目录运行 `sha256sum -c SHA256SUMS`。本机构建和安装收据保存在该次运行的 Artifacts，安装包无发行者签名或 macOS 公证。PR、分支推送和手动运行均在 Actions 内交付检查结果或工件。
+
+发布步骤失败时可重跑失败的作业，使用同一运行的工件补全与标签、提交匹配的工作流草稿。已发布且资产完整匹配时，重跑直接成功。工作流在发布前后核对远程标签解析出的提交。GitHub 的发布请求无法对标签提交执行原子比较，彻底消除请求间的竞态需要 GitHub 在发布前禁止该标签被移动或删除。
 
 ## 从已审核输入重建源码包
 

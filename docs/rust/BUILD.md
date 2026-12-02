@@ -59,4 +59,4 @@ Linux 上安装 Node.js 24、`curl` 和 OpenSSL 命令行工具后，可运行�
 bash scripts/rust-smoke.sh
 ```
 
-冒烟使用随机回环端口、临时目录和本地 IMAP/SMTP 夹具。`Native installers` 工作流在 PR 和 `main`、`dev` 推送时执行 `Rust verification` 与 macOS、Windows 的 `Rust build`。Linux 的 `Rust verification` 执行格式、Clippy、锁定测试和构建、邮件冒烟、启动器测试，以及 `cargo-deny 0.22.2` 的 `cargo deny check licenses advisories`。手动运行和新发布标签还会生成三平台安装器与对应源码。[工作流](../../.github/workflows/build.yml) · [发布流程](../manual-verification-rust.md#发布标签)
+冒烟使用随机回环端口、临时目录和本地 IMAP/SMTP 夹具。`Native installers` 工作流在 PR 和 `main`、`dev` 推送时执行 `Rust verification` 与 macOS、Windows 的 `Rust build`。这两个原生任务均执行 `cargo build --workspace --locked` 和 `cargo test --workspace --locked`。Linux 的 `Rust verification` 执行格式、Clippy、锁定测试和构建、邮件冒烟、启动器测试，以及 `cargo-deny 0.22.2` 的 `cargo deny check licenses advisories`。手动运行和新发布标签还会生成三平台安装器与对应源码。[工作流](../../.github/workflows/build.yml) · [发布流程](../manual-verification-rust.md#发布标签)

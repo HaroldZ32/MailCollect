@@ -136,7 +136,10 @@ def package(args: argparse.Namespace) -> None:
         config = json.loads((PACKAGING / "packager.json").read_text(encoding="utf-8"))
         config.update(version=version, outDir=str(output), binariesDir=str(bins), targetTriple=target,
                       formats=[FORMATS[os_name]])
-        config["licenseFile"] = str(ROOT / "LICENSE")
+        # cargo-packager turns licenseFile into a mount-time agreement for DMGs.
+        # The bundle already carries the GPL and third-party notices as resources.
+        if os_name != "macos":
+            config["licenseFile"] = str(ROOT / "LICENSE")
         config["resources"] = [{"src": str(path), "target": f"licenses/{name}"} for name, path in license_files.items()]
         icon_dir = PACKAGING / "icons"
         config["icons"] = [str(icon_dir / ("mailcollect.ico" if os_name == "windows" else "mailcollect.png"))]

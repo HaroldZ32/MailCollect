@@ -33,7 +33,21 @@ while IFS= read -r line; do
         *\\*|*.sqlite|*.sqlite3|*.db|*.p12|*.pfx|*/secret.key|*/id_rsa|*/id_ed25519|SOURCE.sha256)
             printf 'Source manifest contains a forbidden member: %s\n' "$path" >&2
             exit 1 ;;
-        *.pem|*.key)
+        *.key)
+            # Exact public Sequoia 2.5.1 test fixtures verified for the M3 source archive.
+            case "$hash  $path" in
+                '0e9fde2dcf7a10b8e2188cffd4091bbbeefb5e8c9e9dd18a40fe72403760dd7b  vendor/openpgp/sequoia-openpgp-2.5.1/tests/data/crypto-refresh/v6-minimal-cert.key'|\
+                '03342799f0124c0c05ac59c61c0367c7c2f4af6966c40afe52cfe10b887aa038  vendor/openpgp/sequoia-openpgp-2.5.1/tests/data/crypto-refresh/v6-minimal-secret-locked-for-constrained-envs.key'|\
+                '0dffb0fa727cfeb57fe9f05b9a8401d18af583d58d31e22c712380d717bdbdb9  vendor/openpgp/sequoia-openpgp-2.5.1/tests/data/crypto-refresh/v6-minimal-secret-locked.key'|\
+                'dffcd8609f1ddc8f2165ba14477b34d6c17c8119fca62501069ed5cf85f4bdbb  vendor/openpgp/sequoia-openpgp-2.5.1/tests/data/crypto-refresh/v6-minimal-secret.key') ;;
+                *) printf 'Unapproved key fixture path or SHA-256: %s\n' "$path" >&2; exit 1 ;;
+            esac
+            actual=$(git -C "$repo" --no-replace-objects cat-file blob "$tree:$path" | sha256sum)
+            if [[ ${actual:0:64} != "$hash" ]]; then
+                printf 'Key fixture bytes differ from the approved SHA-256: %s\n' "$path" >&2
+                exit 1
+            fi ;;
+        *.pem)
             case "$path" in
                 crates/mc-mail/src/pop3/fixtures/tls/*.pem|crates/mc-mail/src/smtp/testdata/*.pem) ;;
                 *) printf 'Unapproved key or certificate path: %s\n' "$path" >&2; exit 1 ;;

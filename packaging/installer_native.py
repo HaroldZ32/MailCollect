@@ -75,13 +75,23 @@ def debian(package: Path, scratch: Path, version: str, architecture: str) -> Ite
 def darwin(package: Path, scratch: Path, version: str, architecture: str) -> Iterator[Installed]:
     """Verify and read-only mount a DMG, then copy and run its actual app."""
     output("hdiutil", "verify", str(package))
+    image = plistlib.loads(subprocess.check_output(("hdiutil", "imageinfo", "-plist", str(package)), timeout=120))
+    agreement = image.get("Properties", {}).get("Software License Agreement")
+    agreement_status = {True: "present", False: "absent"}.get(agreement, "not reported")
+    print(f"DMG checksum verified; mount-time license agreement: {agreement_status}", flush=True)
+    expect(agreement is not True, "DMG contains an unexpected mount-time license agreement")
     mount = scratch / "mounted"
     mount.mkdir()
-    attached = subprocess.check_output(("hdiutil", "attach", "-plist", "-readonly", "-nobrowse", "-mountpoint", str(mount), str(package)), timeout=120)
+    attached = subprocess.run(
+        ("hdiutil", "attach", "-plist", "-readonly", "-nobrowse", "-mountpoint", str(mount), str(package)),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=120, check=False,
+    )
+    expect(attached.returncode == 0, f"hdiutil attach exited {attached.returncode}; mount-time license agreement: {agreement_status}")
     try:
-        entities = plistlib.loads(attached)["system-entities"]
+        entities = plistlib.loads(attached.stdout)["system-entities"]
         expect(any(row.get("mount-point") == str(mount) for row in entities), "DMG did not mount at the requested path")
         source = mount / "MailCollect.app"
+        expect((source / "Contents/Info.plist").is_file(), "mounted DMG does not contain the expected MailCollect.app")
         destination = scratch / source.name
         output("ditto", str(source), str(destination))
         contents = destination / "Contents"
@@ -96,7 +106,8 @@ def darwin(package: Path, scratch: Path, version: str, architecture: str) -> Ite
         flags = re.findall(r"^(?:Signature|Authority|TeamIdentifier|Format)=.*$", signature.stderr, re.MULTILINE)
         yield Installed(contents / "MacOS", contents / "Resources/licenses", contents / "Resources" / icon_name,
                         {"install": "DMG verified, mounted read-only and app copied with ditto", "container": INSTALLER_KIND["macos"],
-                         "architecture": architecture, "bundleIdentifier": info["CFBundleIdentifier"],
+                         "architecture": architecture, "mountLicenseAgreement": agreement_status,
+                          "bundleIdentifier": info["CFBundleIdentifier"],
                          "bundleBuildVersion": info["CFBundleVersion"], "applicationSignature": "\n".join(flags) or "unsigned"})
     finally:
         output("hdiutil", "detach", str(mount))

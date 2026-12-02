@@ -28,7 +28,9 @@ shasum -a 256 MailCollect_0.3.0_aarch64.dmg
 Get-FileHash -Algorithm SHA256 .\mailcollect_0.3.0_x64-setup.exe
 ```
 
-The release workflow produces unsigned installers. The macOS build is also unnotarized. If your device requires approved installers, use its normal administrator process. The same release provides `mailcollect-source.tar.gz` for the tagged source and includes its digest in `SHA256SUMS`. [Build and packaging](docs/rust/BUILD.md) · [Platform checks](docs/manual-verification-rust.md)
+The release workflow produces unsigned installers. The macOS build is also unnotarized. After verifying the DMG checksum and confirming that you trust the download, try opening MailCollect from Applications. If macOS blocks it because it cannot verify the developer, use **System Settings → Privacy & Security → Open Anyway** and confirm when prompted, only if your device policy permits. If your device requires approved installers, follow your organization's administrator process. [Apple's first-open instructions](https://support.apple.com/en-us/102445)
+
+The same release provides `mailcollect-source.tar.gz` for the tagged source and includes its digest in `SHA256SUMS`. [Build and packaging](docs/rust/BUILD.md) · [Platform checks](docs/manual-verification-rust.md)
 
 ## First run
 

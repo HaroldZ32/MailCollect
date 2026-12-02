@@ -17,7 +17,7 @@ python3 packaging/package.py --output target/installers
 
 OpenPGP 运行时需要 GnuPG 2.4 的 `gpg`、`gpgconf`、`gpg-agent`。S/MIME 需要 OpenSSL 3 的 `openssl`。Debian 包安装这些依赖、Fontconfig/FreeType 运行库和 CUPS 的 `lp`、`lpstat` 客户端。打印到真实设备还需要本地或远程 CUPS 队列。Windows 安装受信任的 GnuPG 和 OpenSSL 并为测试用户设置 `PATH`，macOS 可安装 Homebrew 的 `gnupg openssl@3`。在启动应用的同一环境执行 `gpg --version`、`gpgconf --version` 和 `openssl version`；若桌面图标的会话环境缺少工具，可从已配置 `PATH` 的终端启动安装目录内的 `mailcollect` 或 `.app/Contents/MacOS/mailcollect`。缺少工具时，普通邮件流程应仍可用，加密操作应返回不含凭据的类型化错误。
 
-`--bin-dir` 接收已经验收的同一目标 `mc-app` 和 `mc-server`，脚本保留其字节并验证可执行格式和架构。没有此选项时脚本从当前源码执行锁定 release 构建。安装入口 `mailcollect` 启动同位置的后台和桌面两个程序。两个独立路径的 SHA-256 与启动器一起记录到 `PACKAGED-INPUTS.sha256`，安装包校验值写到 `SHA256SUMS`。首次安装打包工具或构建需访问公共分发站点。当前入口生成开发验证用的未签名安装包。企业签名、公证或外部发布属于单独交付。
+`--bin-dir` 接收已经验收的同一目标 `mc-app` 和 `mc-server`，脚本保留其字节并验证可执行格式和架构。没有此选项时脚本从当前源码执行锁定 release 构建。安装入口 `mailcollect` 启动同位置的后台和桌面两个程序。两个独立路径的 SHA-256 与启动器一起记录到 `PACKAGED-INPUTS.sha256`，安装包校验值写到 `SHA256SUMS`。首次安装打包工具或构建需访问公共分发站点。当前入口生成无发行者签名的安装包。企业签名和 macOS 公证属于单独交付。
 
 可在 Linux 测试容器中通过下列命令验证实际安装。桌面检查以普通用户运行。
 
@@ -27,7 +27,7 @@ sudo apt-get install -y ./target/installers/*.deb python3 xvfb xauth x11-utils
 xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' python3 packaging/smoke-deb.py
 ```
 
-GitHub Actions 的 `Native installers` 支持在签收分支上手动触发。每个 runner 生成一项安装包、`SHA256SUMS`、`PACKAGED-INPUTS.sha256`、`BUILD-INFO.json` 和 `INSTALLER-RECEIPT.json`。收据记录运行 ID、`GITHUB_SHA`、实际宿主与 Rust 目标、包和程序散列、版本、图标、许可证以及隔离启动结果。Linux 经 apt 安装并打开 Xvfb 窗口，Windows 在临时目录静默安装后运行服务并卸载，macOS 校验并只读挂载 DMG 后复制应用并启动服务。Windows 和 macOS 桌面窗口、真实打印机及真实证书仍使用下方的人工步骤。
+GitHub Actions 的 `Native installers` 支持在签收分支上手动触发，安装器和对应源码均可在该次运行的 Artifacts 下载。每个 runner 生成一项安装包、`SHA256SUMS`、`PACKAGED-INPUTS.sha256`、`BUILD-INFO.json` 和 `INSTALLER-RECEIPT.json`。收据记录运行 ID、`GITHUB_SHA`、实际宿主与 Rust 目标、包和程序散列、版本、图标、许可证以及隔离启动结果。Linux 经 apt 安装并打开 Xvfb 窗口，Windows 在临时目录静默安装后运行服务并卸载，macOS 校验并只读挂载 DMG 后复制应用并启动服务。Windows 和 macOS 桌面窗口、真实打印机及真实证书仍使用下方的人工步骤。
 
 启动器按数据目录持有进程锁。已安装应用采纳服务端的平台默认路径，`MC_DATA_DIR` 可作明确测试覆盖。登录状态和密钥保存在运行时数据目录，关闭窗口会关闭启动器自己启动的服务。
 
@@ -36,6 +36,12 @@ GitHub Actions 的 `Native installers` 支持在签收分支上手动触发。�
 | Linux | `$XDG_DATA_HOME/mailcollect`。该变量缺失或为空时使用 `$HOME/.local/share/mailcollect`。 |
 | Windows | `%APPDATA%\mailcollect` |
 | macOS | `$HOME/Library/Application Support/mailcollect` |
+
+## 发布标签
+
+将 `release/*` 或 `hotfix/*` 合入 `main` 后，由有标签推送权限的维护者在该提交新建并推送 `vX.Y.Z`。标签数字须与 `Cargo.toml` 的工作区版本及实际打包版本一致，并使用未发布的版本号。安装器当前的 `0.1.0` 已被历史标签 `v0.1.0` 占用。首次 Rust 正式发行需在发布分支上另行确定新版本，保留既有标签和 Release。
+
+工作流通过 Linux 检查、三平台原生安装验证与同一提交的源码归档后创建 GitHub Release。Release 包含 Linux x64 `.deb`、Windows x64 NSIS `.exe`、macOS Apple Silicon `.dmg`、`mailcollect-source.tar.gz` 和覆盖四项资产的 `SHA256SUMS`。下载后在同一目录运行 `sha256sum -c SHA256SUMS`。本机构建和安装收据保存在该次运行的 Artifacts，安装包无发行者签名或 macOS 公证。PR、分支推送和手动运行均只在 Actions 内交付检查结果或工件。
 
 ## 从已审核输入重建源码包
 

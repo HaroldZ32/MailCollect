@@ -1,0 +1,39 @@
+From: =?UTF-8?B?5byg5LiJ?= <zhang@example.com>
+To: Ann <ann@example.com>, bob@example.com
+Cc: carol@example.com
+Subject: =?UTF-8?B?5ZCI5ZCM5a6h5om5?=
+Date: Mon, 05 Jan 2026 10:00:00 +0800
+Message-ID: <me@example.com>
+In-Reply-To: <parent@example.com>
+References: <root@example.com> <parent@example.com>
+List-Id: Announce <announce.example>
+X-Unfiltered: 2b7f-secret
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="outer"
+
+--outer
+Content-Type: multipart/alternative; boundary="inner"
+
+--inner
+Content-Type: text/plain; charset=utf-8
+
+plain body
+--inner
+Content-Type: text/html; charset=utf-8
+
+<p>hi</p><script>alert(1)</script><img src="https://tracker.example/p.gif">
+--inner--
+--outer
+Content-Type: image/png; name="logo.png"
+Content-Disposition: inline; filename="logo.png"
+Content-ID: <logo@example.com>
+Content-Transfer-Encoding: base64
+
+aGVsbG8=
+--outer
+Content-Type: application/pdf; name="contract.pdf"
+Content-Disposition: attachment; filename="contract.pdf"
+Content-Transfer-Encoding: base64
+
+JVBERi0xLjQ=
+--outer--

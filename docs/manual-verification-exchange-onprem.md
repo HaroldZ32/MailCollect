@@ -1,8 +1,8 @@
 # 本地 Exchange（EWS）手工验证清单
 
-> 适用版本：MailCollect v1.1 · 适配器 `packages/core/src/mail/ews.ts` · 2026-11-09
+> 适用版本：MailCollect v1.1 与 Rust 版服务端。
 > 目的：真实环境（公司本地 Exchange 2016+）的收发验证。**本清单不是 CI 门禁**：
-> 自动测试只使用 XML fixture（`ews.test.ts` / `autodiscover.test.ts`），不连真实服务器（AC-38）。
+> 自动测试使用 XML 和本地回环 HTTPS fixture，不连真实服务器（AC-38）。
 
 ## 0. 范围与前提
 
@@ -31,7 +31,7 @@
 | `authMode` | `password` / `ntlm` | 否，默认 `password` | `ntlm` |
 | `ewsUser` | 登录名；缺省用账号邮箱 | 否 | `CORP\alice` 或 `alice@corp.example.com` |
 | `ewsDomain` | NTLM 域；缺省空 | NTLM 建议填 | `CORP` |
-| `ewsTimeoutMs` | 单次请求超时（1000–120000） | 否，默认 30000 | `45000` |
+| `ewsTimeoutMs` | 单次 SOAP 操作超时（1000–120000，含连接、认证和响应体） | 否，默认 30000 | `45000` |
 | `ewsPageSize` | FindItem 每页条数（1–200） | 否，默认 50 | `100` |
 | secret | 密码，AES-256-GCM 加密落盘 | 是 | 不在 config/日志/错误里出现 |
 
@@ -84,16 +84,22 @@
 ## 5. NTLM 专项
 
 1. 设 `authMode=ntlm`，`ewsUser` 用 `域\用户名` 或 `用户名@域`，`ewsDomain` 填 NetBIOS 域。
+   Rust 适配器会拆分 `CORP\alice`，使用 `CORP` 作为域、`alice` 作为用户名；裸用户名使用
+   `ewsDomain`。UPN（例如 `alice@corp.example.com`）作为完整用户名发送，NTLM 域字段留空。
 2. 期望三次握手成功（无认证 401 → Type1 → Type2 → Type3 → 200），`verify` 通过。
-   注意：适配器不持有长连接，每次 SOAP 请求都会重新握手（3 个往返），因此 NTLM 下的同步比 Basic 慢，
-   属于预期行为；不要据此判断「卡死」。
+   Rust 服务端为每次 SOAP 操作建立一条经过系统证书验证的 HTTPS/HTTP 1.1 连接，三次往返均使用该连接。
+   用同一个账号刷新文件夹并同步一次，确认连接验证与实际轮询都能完成。
 3. 失败排查：
    - 401 且服务器只给 `Negotiate`（无 `NTLM`）：公司可能只允许 Kerberos/Negotiate —— 本版不承诺，
      记录在证据表，改用 `password`（若 IIS 允许 Basic）或请管理员放开 NTLM。
-   - 401 且反复要求 Type1：确认客户端与服务器之间没有代理剥离 `Authorization` 头；
-     NTLM 需要同一 TCP 连接，代理/负载均衡可能破坏握手。
+   - 握手时断开连接或反复出现 401：请管理员确认 IIS 允许同连接 NTLM、代理保留认证头，
+     并记录 EWS 虚拟目录的 Extended Protection 要求。当前 Rust NTLM 客户端缺少 TLS 通道绑定。
+     要求通道绑定的站点应由管理员确认是否允许已受信任 HTTPS 上的 `password`，或改用受站点策略支持的客户端。
    - 账号被锁：检查是否用了错误域格式。
-4. **不要**在日志/截图中出现密码；错误文案必须是 `auth: ...` 且无凭据。
+4. **不要**在日志/截图中出现密码或认证头。认证拒绝应返回可读的 `auth` 错误。
+
+Rust 的 NTLMv2 时间戳按 MS-NLMP 使用 `116444736000000000` 个 100 纳秒间隔作为
+FILETIME 与 Unix 纪元之差。TypeScript 参考实现的常数少一位，换算时间约早 332 年。
 
 ## 6. 错误与安全核对
 

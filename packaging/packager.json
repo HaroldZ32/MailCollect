@@ -1,0 +1,42 @@
+{
+  "name": "mailcollect",
+  "productName": "MailCollect",
+  "identifier": "io.github.haroldz32.mailcollect",
+  "description": "Local MailCollect desktop and mail service",
+  "homepage": "https://github.com/HaroldZ32/MailCollect",
+  "authors": ["MailCollect contributors"],
+  "publisher": "MailCollect",
+  "category": "Productivity",
+  "binaries": [
+    {"path": "mailcollect", "main": true},
+    {"path": "mc-app"},
+    {"path": "mc-server"}
+  ],
+  "deb": {
+    "packageName": "mailcollect",
+    "section": "mail",
+    "depends": [
+      "libgcc-s1",
+      "libfontconfig1",
+      "libfreetype6",
+      "libx11-6",
+      "libx11-xcb1",
+      "libxcb1",
+      "libxcursor1",
+      "libxi6",
+      "libxrandr2",
+      "libxkbcommon0",
+      "libxkbcommon-x11-0",
+      "libwayland-client0",
+      "libwayland-cursor0",
+      "cups-client",
+      "gpg (>= 2.4)",
+      "gpg-agent (>= 2.4)",
+      "gpgconf (>= 2.4)",
+      "openssl (>= 3.0)"
+    ]
+  },
+  "nsis": {
+    "installMode": "currentUser"
+  }
+}

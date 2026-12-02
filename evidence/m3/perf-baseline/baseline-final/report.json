@@ -1,0 +1,217 @@
+{
+  "environment": {
+    "kernel": "7.0.0-43-generic",
+    "arch": "x86_64",
+    "cpu": "AMD Ryzen 7 7840H w/ Radeon 780M Graphics",
+    "visibleCpus": 16,
+    "memory": "30496364 kB",
+    "loadAverageStart": [
+      9.1220703125,
+      7.8310546875,
+      6.10107421875
+    ],
+    "xvfbScreen": "1600x1000x24",
+    "viewport": [
+      1440,
+      900
+    ],
+    "softwareRendering": true,
+    "python": "3.14.4",
+    "sqlite": "3.46.1",
+    "tesseract": "tesseract 5.5.0",
+    "loadAverageEnd": [
+      11.67724609375,
+      9.54833984375,
+      7.0390625
+    ]
+  },
+  "seed": {
+    "mails": 10000,
+    "tasks": 1000,
+    "utc": "2026-11-23T00:00:00Z"
+  },
+  "coldStart": [
+    {
+      "serverAndAppMs": 628.41836,
+      "appOnlyMs": 620.148791,
+      "visibleSubject": "PERFMAIL09999"
+    },
+    {
+      "serverAndAppMs": 503.241981,
+      "appOnlyMs": 495.085709,
+      "visibleSubject": "PERFMAIL09999"
+    },
+    {
+      "serverAndAppMs": 514.624405,
+      "appOnlyMs": 506.431223,
+      "visibleSubject": "PERFMAIL09999"
+    },
+    {
+      "serverAndAppMs": 516.177071,
+      "appOnlyMs": 508.124258,
+      "visibleSubject": "PERFMAIL09999"
+    },
+    {
+      "serverAndAppMs": 564.996683,
+      "appOnlyMs": 556.7715,
+      "visibleSubject": "PERFMAIL09999"
+    }
+  ],
+  "list": {
+    "pagination": {
+      "rows": 10000,
+      "pages": 100,
+      "elapsedMs": 57822.161425
+    },
+    "scroll": {
+      "warmupsMs": [
+        751.037539,
+        416.79767
+      ],
+      "samplesMs": [
+        488.690452,
+        513.566728,
+        523.051766,
+        485.9704,
+        478.700016,
+        527.265903,
+        461.950756,
+        482.144477,
+        469.589515,
+        506.522658,
+        496.681207,
+        496.247425,
+        515.426142,
+        492.423927,
+        519.664564,
+        479.004079,
+        472.126408,
+        466.15882,
+        459.003277,
+        455.004033
+      ],
+      "p95Ms": 523.051766
+    },
+    "select": {
+      "warmupsMs": [
+        1161.801566,
+        532.21645
+      ],
+      "samplesMs": [
+        441.445178,
+        534.410815,
+        480.801664,
+        506.250696,
+        492.178207,
+        543.736257,
+        490.72912,
+        540.992439,
+        522.618165,
+        555.124433,
+        481.467279,
+        514.344969,
+        534.225891,
+        595.405452,
+        697.54921,
+        546.841748,
+        496.164327,
+        498.610955,
+        559.781257,
+        685.729155
+      ],
+      "p95Ms": 685.729155
+    }
+  },
+  "gantt": {
+    "taskRows": 1000,
+    "zoom": [
+      {
+        "error": "timeout waiting for visible changed pixels"
+      },
+      {
+        "error": "timeout waiting for visible changed pixels"
+      },
+      {
+        "error": "timeout waiting for visible changed pixels"
+      },
+      {
+        "error": "timeout waiting for visible changed pixels"
+      },
+      {
+        "error": "timeout waiting for visible changed pixels"
+      }
+    ],
+    "drag": [
+      {
+        "error": "timeout waiting for real task PATCH acknowledgement",
+        "from": [
+          982,
+          243
+        ],
+        "to": [
+          954,
+          243
+        ]
+      },
+      {
+        "error": "timeout waiting for real task PATCH acknowledgement",
+        "from": [
+          982,
+          243
+        ],
+        "to": [
+          1010,
+          243
+        ]
+      },
+      {
+        "error": "timeout waiting for real task PATCH acknowledgement",
+        "from": [
+          982,
+          243
+        ],
+        "to": [
+          954,
+          243
+        ]
+      },
+      {
+        "error": "timeout waiting for real task PATCH acknowledgement",
+        "from": [
+          982,
+          243
+        ],
+        "to": [
+          1010,
+          243
+        ]
+      },
+      {
+        "error": "timeout waiting for real task PATCH acknowledgement",
+        "from": [
+          982,
+          243
+        ],
+        "to": [
+          954,
+          243
+        ]
+      }
+    ]
+  },
+  "failures": [
+    {
+      "ganttProcess": "Command '['/tmp/mailcollect-native-perf-9pg6f19z/mc-app']' timed out after 25 seconds"
+    }
+  ],
+  "binariesSha256": {
+    "mc-app": "efb6a7a3c7b9e2b57cabee0166e4f859fb89c5edb7c0d5bb02b2c0a89de38857",
+    "mc-server": "bd91247ef80c8d64910d44d8875fdfb0940a9c5134ce3c4e95df6945c37128cb"
+  },
+  "benchmarks": {
+    "cold": true,
+    "drag": false,
+    "zoom": false,
+    "listCoverage": true
+  }
+}

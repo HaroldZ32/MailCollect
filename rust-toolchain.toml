@@ -1,0 +1,5 @@
+# Rust 1.99.0 is the frozen compiler for M1-M3.
+[toolchain]
+channel = "1.99.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

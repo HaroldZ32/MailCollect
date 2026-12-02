@@ -1,158 +1,118 @@
-name: build
+name: Native installers
 
-# 用法：
-#   推 v* 标签        → 三端打包 + 自动建 GitHub Release（附安装包与 SHA256）
-#   手动触发          → 只打包，产物进 workflow artifacts
-#   PR / 推 dev       → 只跑门禁，不打包（省时间）
 on:
   push:
     branches: [main, dev]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: installers-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
 jobs:
-  # 门禁单独一个 job：PR 上只跑这个，不浪费三台机器
   verify:
-    name: verify
-    runs-on: ubuntu-latest
+    name: Rust verification
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-          cache: npm
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run smoke
+      - name: Install build and smoke prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ca-certificates pkg-config libfontconfig1-dev libfreetype-dev cups-client curl gpg gpg-agent gpgconf openssl
+      - uses: ./.github/actions/crypto-build-tools
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --locked
+      - run: test -x /usr/bin/lp && test -x /usr/bin/lpstat
+      - run: bash scripts/rust-smoke.sh
+      - run: cargo test --locked --manifest-path packaging/launcher/Cargo.toml
+      - name: Archive matching source and dependency checksums
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p target/release-source
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash packaging/release-source.sh "$GITHUB_SHA" target/release-source/mailcollect-source.tar.gz
+          (cd target/release-source && sha256sum mailcollect-source.tar.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: MailCollect-source-${{ github.sha }}
+          if-no-files-found: error
+          path: target/release-source/
 
   dist:
-    name: dist-${{ matrix.target }}
+    name: Native installer (${{ matrix.os }})
     needs: verify
-    # PR 只验代码，不打三端包
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            target: win
-          - os: macos-latest
-            target: mac
-          - os: ubuntu-latest
-            target: linux
+        os: [ubuntu-24.04, windows-2025, macos-15]
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-python@v5
         with:
-          node-version: "24"
-          cache: npm
-
-      - run: npm ci
-
-      # UI 构建 + 服务端单文件打包 + Electron main/preload
-      - name: Build production bundle
-        run: node apps/desktop/scripts/build-prod.mjs
-
-      # 只在真的配了证书时才注入签名变量。
-      # 关键：不能把空的 CSC_LINK 传下去——electron-builder 见到「已设置」就会去
-      # 打开它当证书文件，macOS 上会直接报 `<项目目录> not a file` 并失败。
-      - name: Signing env (only when configured)
-        shell: bash
+          python-version: "3.13"
+      - name: Install Linux build and installed-window tools
+        if: runner.os == 'Linux'
         run: |
-          if [ -n "${{ secrets.CSC_LINK }}" ]; then
-            echo "CSC_LINK=${{ secrets.CSC_LINK }}" >> "$GITHUB_ENV"
-            printf 'CSC_KEY_PASSWORD=%s\n' "${{ secrets.CSC_KEY_PASSWORD }}" >> "$GITHUB_ENV"
-            echo "已配置代码签名证书"
-          else
-            echo "未配置证书，产物为未签名包"
-          fi
-
-      # 在目标平台上打包：Windows → NSIS，macOS → dmg，Linux → AppImage
-      - name: Package
-        working-directory: apps/desktop
-        run: npx electron-builder --${{ matrix.target }} --publish never
-
-      # Linux：直接检查真正会随 AppImage 发布的 app.asar，证明打包后的 server
-      # 能启动、SQL 资产齐全、//api/* 不会落到 SPA 的 index.html。
-      - name: Check packaged artifact
-        if: matrix.target == 'linux'
-        run: node scripts/desktop-package-check.mjs --asar apps/desktop/release/linux-unpacked/resources/app.asar
-
-      # GitHub 会把上传文件名里的空格换成点（MailCollect Setup.exe → MailCollect.Setup.exe），
-      # 所以校验和里也必须写改名后的文件名，否则 sha256sum -c 对不上。
-      - name: Checksums
-        shell: bash
-        working-directory: apps/desktop/release
-        run: |
-          shopt -s nullglob
-          files=(*.exe *.dmg *.AppImage)
-          if [ ${#files[@]} -eq 0 ]; then echo "没有产物"; exit 1; fi
-          : > "SHA256SUMS-${{ matrix.target }}.txt"
-          for f in "${files[@]}"; do
-            sum=$(sha256sum "$f" | cut -d' ' -f1)
-            echo "$sum  ${f// /.}" >> "SHA256SUMS-${{ matrix.target }}.txt"
-          done
-          cat "SHA256SUMS-${{ matrix.target }}.txt"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: MailCollect-${{ matrix.target }}
-          if-no-files-found: error
-          retention-days: 14
-          path: |
-            apps/desktop/release/*.exe
-            apps/desktop/release/*.dmg
-            apps/desktop/release/*.AppImage
-            apps/desktop/release/SHA256SUMS-*.txt
-
-  # 只有打 tag 时才发布成正式 Release，给一个永久的公开下载地址
-  release:
-    name: release
-    needs: dist
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Combine checksums
-        run: |
-          cd dist
-          ls -lh
-          cat SHA256SUMS-*.txt > SHA256SUMS.txt || true
-          rm -f SHA256SUMS-win.txt SHA256SUMS-mac.txt SHA256SUMS-linux.txt
-          cat SHA256SUMS.txt
-
-      - name: Publish GitHub Release
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ca-certificates pkg-config libfontconfig1-dev libfreetype-dev xvfb xauth x11-utils
+      - uses: ./.github/actions/crypto-build-tools
+      - name: Install pinned packager
+        run: cargo install cargo-packager --version '=0.11.8' --locked
+      - name: Build unsigned installer
+        run: python packaging/package.py --output target/installers
+      - name: Install Debian package
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y ./target/installers/*.deb
+      - name: Prepare macOS smoke runtime
+        if: runner.os == 'macOS'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
-          assets=()
-          for f in dist/*.exe dist/*.dmg dist/*.AppImage dist/SHA256SUMS.txt; do
-            [ -f "$f" ] && assets+=("$f")
+          for formula in gnupg openssl@3; do
+            brew list --versions "$formula" >/dev/null || brew install "$formula"
+            printf '%s\n' "$(brew --prefix "$formula")/bin" >> "$GITHUB_PATH"
           done
-          if [ ${#assets[@]} -eq 0 ]; then
-            echo "没有可发布的产物"; exit 1
-          fi
-          printf '待上传:%s\n' "${assets[@]}"
-          gh release create "$TAG" "${assets[@]}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "MailCollect $TAG" \
-            --generate-notes \
-            --verify-tag
+      - name: Prepare Windows smoke runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $git = Split-Path (Split-Path (Get-Command git.exe).Source -Parent) -Parent
+          $runtime = Join-Path $git 'usr\bin'
+          foreach ($tool in @('gpg.exe', 'gpg-agent.exe', 'gpgconf.exe', 'openssl.exe')) {
+            if (-not (Test-Path (Join-Path $runtime $tool) -PathType Leaf)) {
+              throw "Git for Windows runtime does not include $tool"
+            }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $runtime
+      - name: Check actual installer and run installed native service
+        run: python -B packaging/installer_receipt.py target/installers
+      - name: Save installer and checksums with this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: MailCollect-${{ runner.os }}-${{ runner.arch }}
+          if-no-files-found: error
+          path: |
+            target/installers/*.deb
+            target/installers/*.exe
+            target/installers/*.dmg
+            target/installers/*.sha256
+            target/installers/SHA256SUMS
+            target/installers/BUILD-INFO.json
+            target/installers/INSTALLER-RECEIPT.json

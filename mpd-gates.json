@@ -1,9 +1,10 @@
 {
   "version": 1,
   "gates": {
-    "typecheck": { "argv": ["npm", "run", "typecheck"] },
-    "tests": { "argv": ["npm", "test"] },
-    "build": { "argv": ["npm", "run", "build"] },
-    "smoke": { "argv": ["npm", "run", "smoke"] }
+    "fmt": { "argv": ["cargo", "fmt", "--all", "--", "--check"] },
+    "clippy": { "argv": ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"] },
+    "tests": { "argv": ["cargo", "test", "--workspace"] },
+    "build": { "argv": ["cargo", "build", "--workspace", "--locked"] },
+    "smoke": { "argv": ["bash", "scripts/rust-smoke.sh"] }
   }
 }

@@ -28,7 +28,9 @@ shasum -a 256 MailCollect_0.3.0_aarch64.dmg
 Get-FileHash -Algorithm SHA256 .\mailcollect_0.3.0_x64-setup.exe
 ```
 
-发布工作流生成未签名的安装包，macOS 版本也未经公证。受管设备如要求批准安装，请按组织的流程联系管理员。同一版本还提供对应标签的源码 `mailcollect-source.tar.gz`，其摘要同样列在 `SHA256SUMS` 中。[构建与打包](docs/rust/BUILD.md) · [安装和平台验收](docs/manual-verification-rust.md)
+发布工作流生成未签名的安装包，macOS 版本也未经公证。核对 DMG 的校验值并确认信任下载来源后，先从「应用程序」尝试打开 MailCollect。如果 macOS 因无法验证开发者而拦截，仅在设备策略允许时，进入「系统设置 → 隐私与安全性 → 仍要打开」，并按提示确认。受管设备如要求批准安装，请按组织的流程联系管理员。[Apple 首次打开说明](https://support.apple.com/en-us/102445)
+
+同一版本还提供对应标签的源码 `mailcollect-source.tar.gz`，其摘要同样列在 `SHA256SUMS` 中。[构建与打包](docs/rust/BUILD.md) · [安装和平台验收](docs/manual-verification-rust.md)
 
 ## 首次启动
 

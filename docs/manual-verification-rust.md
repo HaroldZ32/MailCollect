@@ -39,7 +39,7 @@ GitHub Actions 的 `Native installers` 支持在签收分支上手动触发，�
 
 ## 发布标签
 
-将 `release/*` 或 `hotfix/*` 合入 `main` 后，由有标签推送权限的维护者在该提交新建并推送 `vX.Y.Z`。标签数字须与 `Cargo.toml` 的工作区版本及实际打包版本一致，并使用未发布的版本号。安装器当前的 `0.1.0` 已被历史标签 `v0.1.0` 占用。首次 Rust 正式发行需在发布分支上另行确定新版本，保留既有标签和 Release。
+将 `release/*` 或 `hotfix/*` 合入 `main` 后，由有标签推送权限的维护者在该提交新建并推送 `vX.Y.Z`。标签数字须与 `Cargo.toml` 的工作区版本及实际打包版本一致，并使用未发布的版本号。本次 Rust 安装器使用 `0.3.0`，对应 `v0.3.0`。保留既有标签和 Release，包括历史 `v0.1.0`。
 
 `HaroldZ32/MailCollect` 的新版本标签通过 Linux 检查、三平台原生安装验证与同一提交的源码归档后，工作流在草稿中组装 GitHub Release。Release 包含 Linux x64 `.deb`、Windows x64 NSIS `.exe`、macOS Apple Silicon `.dmg`、`mailcollect-source.tar.gz` 和覆盖四项资产的 `SHA256SUMS`。下载后在同一目录运行 `sha256sum -c SHA256SUMS`。本机构建和安装收据保存在该次运行的 Artifacts，安装包无发行者签名或 macOS 公证。PR、分支推送和手动运行均在 Actions 内交付检查结果或工件。
 

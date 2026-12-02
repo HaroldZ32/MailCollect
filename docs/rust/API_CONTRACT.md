@@ -302,7 +302,7 @@ M1 只有两个分页/增量端点：
 interface HealthResponse {
   ok: true;
   status: "ok";          // 兼容 rust-smoke 的既有断言，固定字面量 "ok"（§10 D12）
-  version: string;      // mc-server 的 crate 版本，如 "0.1.0"
+  version: string;      // mc-server 的 crate 版本，如 "0.4.0"
   dbPath: string;       // 固定字面量 "sqlite"（不是真实路径，勿解析）
   hasProfile: boolean;  // user_profile 是否已存在
   accountCount: number; // 账号总数

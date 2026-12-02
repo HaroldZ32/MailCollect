@@ -59,4 +59,11 @@ Linux 上安装 Node.js 24、`curl` 和 OpenSSL 命令行工具后，可运行�
 bash scripts/rust-smoke.sh
 ```
 
-冒烟使用随机回环端口、临时目录和本地 IMAP/SMTP 夹具。`Native installers` 工作流在 PR 和 `main`、`dev` 推送时执行 `Rust verification` 与 macOS、Windows 的 `Rust build`。这两个原生任务均执行 `cargo build --workspace --locked` 和 `cargo test --workspace --locked`。Linux 的 `Rust verification` 执行格式、Clippy、锁定测试和构建、邮件冒烟、启动器测试，以及 `cargo-deny 0.22.2` 的 `cargo deny check licenses advisories`。手动运行和新发布标签还会生成三平台安装器与对应源码。[工作流](../../.github/workflows/build.yml) · [发布流程](../manual-verification-rust.md#发布标签)
+冒烟使用随机回环端口、临时目录和本地 IMAP/SMTP 夹具。`Native installers` 工作流在 PR 和 `main`、`dev` 分支推送时执行下表中的检查。
+
+| 平台 | CI 检查 |
+| --- | --- |
+| Linux | 格式、Clippy、锁定的全工作区测试和构建、邮件冒烟、独立启动器测试，以及 `cargo-deny 0.22.2` 的 `cargo deny check licenses advisories`。 |
+| macOS、Windows | `cargo build --workspace --locked`、`cargo test --locked -p mc-shared` 和 `cargo test --locked --manifest-path packaging/launcher/Cargo.toml`。 |
+
+手动运行和正式仓库的新发布标签执行 Linux 全量检查，生成对应源码和三平台原生安装器，并在各平台从实际安装产物启动服务进行验证。Linux 还使用 Xvfb 验证已安装的桌面窗口。[工作流](../../.github/workflows/build.yml) · [发布流程](../manual-verification-rust.md#发布标签)

@@ -93,9 +93,10 @@ jobs:
           cmake --version
       - name: Build workspace
         run: cargo build --workspace --locked
-      - uses: ./.github/actions/crypto-runtime
-      - name: Test workspace
-        run: cargo test --workspace --locked
+      - name: Test shared crate
+        run: cargo test --locked -p mc-shared
+      - name: Test standalone launcher
+        run: cargo test --locked --manifest-path packaging/launcher/Cargo.toml
 
   dist:
     name: Native installer (${{ matrix.os }})

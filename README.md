@@ -6,26 +6,26 @@ MailCollect is a local, single-user desktop email workspace for Windows, macOS a
 
 ## Install
 
-Download the installer for your machine and `SHA256SUMS` from the same v0.3.0 release. [GitHub Releases](https://github.com/HaroldZ32/MailCollect/releases)
+Download the installer for your machine and `SHA256SUMS` from the same v0.4.0 release. [GitHub Releases](https://github.com/HaroldZ32/MailCollect/releases)
 
 | Platform | Asset | Install |
 | --- | --- | --- |
-| Linux x86-64, Debian package | `mailcollect_0.3.0_amd64.deb` | Run `sudo apt install ./mailcollect_0.3.0_amd64.deb` in the download directory, then open MailCollect from the application menu. |
-| Windows x64 | `mailcollect_0.3.0_x64-setup.exe` | Run the NSIS installer and open the MailCollect shortcut. The installer installs for the current user. |
-| macOS Apple Silicon | `MailCollect_0.3.0_aarch64.dmg` | Open the disk image, drag MailCollect to Applications and open it there. |
+| Linux x86-64, Debian package | `mailcollect_0.4.0_amd64.deb` | Run `sudo apt install ./mailcollect_0.4.0_amd64.deb` in the download directory, then open MailCollect from the application menu. |
+| Windows x64 | `mailcollect_0.4.0_x64-setup.exe` | Run the NSIS installer and open the MailCollect shortcut. The installer installs for the current user. |
+| macOS Apple Silicon | `MailCollect_0.4.0_aarch64.dmg` | Open the disk image, drag MailCollect to Applications and open it there. |
 
 Verify the download before opening it. Use the following command in the download directory and compare the digest with the entry for your exact filename in `SHA256SUMS`.
 
 ```sh
 # Linux
-sha256sum mailcollect_0.3.0_amd64.deb
+sha256sum mailcollect_0.4.0_amd64.deb
 # macOS
-shasum -a 256 MailCollect_0.3.0_aarch64.dmg
+shasum -a 256 MailCollect_0.4.0_aarch64.dmg
 ```
 
 ```powershell
 # Windows
-Get-FileHash -Algorithm SHA256 .\mailcollect_0.3.0_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\mailcollect_0.4.0_x64-setup.exe
 ```
 
 The release workflow produces unsigned installers. The macOS build is also unnotarized. After verifying the DMG checksum and confirming that you trust the download, try opening MailCollect from Applications. If macOS blocks it because it cannot verify the developer, use **System Settings → Privacy & Security → Open Anyway** and confirm when prompted, only if your device policy permits. If your device requires approved installers, follow your organization's administrator process. [Apple's first-open instructions](https://support.apple.com/en-us/102445)

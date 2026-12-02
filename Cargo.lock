@@ -3195,7 +3195,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mc-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "futures",
@@ -3220,7 +3220,7 @@ dependencies = [
 
 [[package]]
 name = "mc-ext"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "mc-shared",
  "semver",
@@ -3235,7 +3235,7 @@ dependencies = [
 
 [[package]]
 name = "mc-llm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures",
  "mc-shared",
@@ -3249,7 +3249,7 @@ dependencies = [
 
 [[package]]
 name = "mc-mail"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ammonia",
  "async-imap",
@@ -3292,7 +3292,7 @@ dependencies = [
 
 [[package]]
 name = "mc-pipeline"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jiff",
  "mc-llm",
@@ -3307,7 +3307,7 @@ dependencies = [
 
 [[package]]
 name = "mc-print"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "harfrust 0.16.2",
  "jiff",
@@ -3322,7 +3322,7 @@ dependencies = [
 
 [[package]]
 name = "mc-rules"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jiff",
  "mc-llm",
@@ -3336,7 +3336,7 @@ dependencies = [
 
 [[package]]
 name = "mc-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "futures",
@@ -3363,7 +3363,7 @@ dependencies = [
 
 [[package]]
 name = "mc-shared"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ammonia",
  "jiff",
@@ -3377,7 +3377,7 @@ dependencies = [
 
 [[package]]
 name = "mc-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -4252,9 +4252,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs12"

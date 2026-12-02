@@ -6,26 +6,26 @@ MailCollect 是 Windows、macOS 和 Linux 上的单用户本地邮件工作台�
 
 ## 安装
 
-在同一个 v0.3.0 发布页下载适合电脑的安装包和 `SHA256SUMS`。[GitHub Releases](https://github.com/HaroldZ32/MailCollect/releases)
+在同一个 v0.4.0 发布页下载适合电脑的安装包和 `SHA256SUMS`。[GitHub Releases](https://github.com/HaroldZ32/MailCollect/releases)
 
 | 平台 | 文件 | 安装方式 |
 | --- | --- | --- |
-| Linux x86-64，Debian 软件包 | `mailcollect_0.3.0_amd64.deb` | 在下载目录运行 `sudo apt install ./mailcollect_0.3.0_amd64.deb`，然后从应用菜单打开 MailCollect。 |
-| Windows x64 | `mailcollect_0.3.0_x64-setup.exe` | 运行 NSIS 安装程序，再打开 MailCollect 快捷方式。安装范围为当前用户。 |
-| macOS Apple Silicon | `MailCollect_0.3.0_aarch64.dmg` | 打开磁盘映像，将 MailCollect 拖到「应用程序」并从那里打开。 |
+| Linux x86-64，Debian 软件包 | `mailcollect_0.4.0_amd64.deb` | 在下载目录运行 `sudo apt install ./mailcollect_0.4.0_amd64.deb`，然后从应用菜单打开 MailCollect。 |
+| Windows x64 | `mailcollect_0.4.0_x64-setup.exe` | 运行 NSIS 安装程序，再打开 MailCollect 快捷方式。安装范围为当前用户。 |
+| macOS Apple Silicon | `MailCollect_0.4.0_aarch64.dmg` | 打开磁盘映像，将 MailCollect 拖到「应用程序」并从那里打开。 |
 
 打开文件前，在下载目录运行对应的命令，并将结果与 `SHA256SUMS` 里同名文件的摘要核对。
 
 ```sh
 # Linux
-sha256sum mailcollect_0.3.0_amd64.deb
+sha256sum mailcollect_0.4.0_amd64.deb
 # macOS
-shasum -a 256 MailCollect_0.3.0_aarch64.dmg
+shasum -a 256 MailCollect_0.4.0_aarch64.dmg
 ```
 
 ```powershell
 # Windows
-Get-FileHash -Algorithm SHA256 .\mailcollect_0.3.0_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\mailcollect_0.4.0_x64-setup.exe
 ```
 
 发布工作流生成未签名的安装包，macOS 版本也未经公证。核对 DMG 的校验值并确认信任下载来源后，先从「应用程序」尝试打开 MailCollect。如果 macOS 因无法验证开发者而拦截，仅在设备策略允许时，进入「系统设置 → 隐私与安全性 → 仍要打开」，并按提示确认。受管设备如要求批准安装，请按组织的流程联系管理员。[Apple 首次打开说明](https://support.apple.com/en-us/102445)

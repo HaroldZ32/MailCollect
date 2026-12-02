@@ -7,7 +7,7 @@ if [[ $# != 2 || ! $1 =~ ^[0-9a-f]{40}$ || $2 != *.tar.gz || -e $2 || -L $2 ]]; 
 fi
 root=$(git rev-parse --show-toplevel)
 source_paths=(
-    .github AGENT.md Cargo.toml Cargo.lock LICENSE README.md deny.toml rust-toolchain.toml
+    .github AGENT.md Cargo.toml Cargo.lock LICENSE README.md README-CN.md deny.toml rust-toolchain.toml
     crates docs packaging vendor scripts/fixtures/rust-smoke-e2e.mjs scripts/fixtures/rust-smoke-mail.mjs
     scripts/rust-smoke.sh scripts/ui-evidence.sh
 )

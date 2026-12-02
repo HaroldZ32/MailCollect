@@ -1,0 +1,17 @@
+[package]
+name = "mc-pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[dependencies]
+mc-shared.workspace = true
+mc-llm.workspace = true
+mc-rules.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jiff.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

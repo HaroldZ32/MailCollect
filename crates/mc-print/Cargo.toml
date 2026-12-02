@@ -1,0 +1,19 @@
+[package]
+name = "mc-print"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[dependencies]
+jiff.workspace = true
+thiserror.workspace = true
+krilla = { version = "=0.8.2", default-features = false }
+harfrust = "=0.16.2"
+skrifa = "=0.49.0"
+unicode-bidi = "0.3.18"
+unicode-linebreak = "0.1.5"
+unicode-segmentation = "1.13.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio.workspace = true

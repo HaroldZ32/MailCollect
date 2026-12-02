@@ -13,7 +13,7 @@
 - 仓库已按 `AGENT.md` 安装依赖并能启动桌面端或服务端。
 - 手上有一个可登录的个人 Microsoft 账号。
 - 能访问 <https://portal.azure.com>（或 Entra 管理中心）创建应用注册。
-- 令牌缓存目录可写（`cachePath` 指向的用户数据目录）。
+- 用户数据目录可写。Rust 服务端为每个 Graph 账号分配加密令牌缓存。
 
 ## 1. Azure 应用注册
 
@@ -46,8 +46,7 @@
   "email": "you@outlook.com",
   "config": {
     "clientId": "<应用(客户端) ID>",
-    "tenant": "",
-    "cachePath": "<用户数据目录>/graph-token-<accountId>.json"
+    "tenant": ""
   }
 }
 ```
@@ -55,7 +54,8 @@
 - `clientId`：**只来自账号 config**，适配器不读环境变量。
 - `tenant`：留空或 `common`（个人账号必须走 `common`；填具体租户会登录失败）。
 - `scopes`：可选；留空使用默认 `Mail.Read,offline_access`，一般不要手填。
-- `cachePath`：必填，令牌缓存文件（写在磁盘上按 `0600` 保存）；留空会得到类型化错误。
+- Rust 服务端根据账号 ID 在用户数据目录的 `graph-tokens/` 下分配缓存。客户端无需填写 `cachePath`。
+  使用过自定义 `cachePath` 的旧账号升级后需要重新进行一次设备码登录。
 - 不要填 `clientSecret`：设备码是公共客户端，没有客户端密码。
 
 预期：保存账号不崩溃。缺 `clientId` 时应得到**类型化 `not_configured` 错误**（文案点名
@@ -139,7 +139,9 @@
 
 1. 检查服务端日志、桌面日志、错误提示：不得出现 access token、refresh token、
    客户端密码；错误文案只描述原因。
-2. `cachePath` 文件权限应为 `0600`（仅当前用户可读写），并把它当作凭据看待。
+2. Rust 服务端缓存文件 `graph-tokens/<accountId>.enc` 应为密文，Unix 文件权限应为 `0600`。
+   登录后重复同步，并重启服务端再同步一次，预期无需再次输入设备码。
+   变更 Graph 连接配置或删除账号后，预期旧缓存被移除。
 3. 设备码 `userCode` 不是长期凭据，但也不应写进可长期检索的日志。
 
 ## 11. 失败排查
@@ -150,7 +152,7 @@
 | `AADSTS7000218` | 未开启「允许公共客户端流」 | 应用注册 → 身份验证 → 允许公共客户端流 = 是 |
 | `AADSTS65001` / `consent_required` | 权限未同意 | 重新设备码登录并同意全部权限 |
 | 登录成功但发信/写操作 `403 Authorization_RequestDenied` | 缺 `Mail.Send` / `Mail.ReadWrite` | 补 API 权限后重新授权 |
-| `401 InvalidAuthenticationToken` | 令牌过期或缓存损坏 | 删除 `cachePath` 文件后重新登录 |
+| `401 InvalidAuthenticationToken` | 令牌过期、已撤销或缓存损坏 | 在账号设置重新进行设备码登录 |
 | 个人账号登录报「账号不在租户中」 | `tenant` 填了具体租户 / `organizations` | `tenant` 留空（= `common`） |
 | 一直转圈、没有设备码提示 | `clientId` 缺失或公共客户端未开启 | 查看是否 `not_configured`；检查公共客户端设置 |
 | 设备码超时 | 未在有效期内完成登录 | 重新发起登录 |
@@ -165,8 +167,8 @@
 - **已由单元测试覆盖（fake fetch / fake auth，不连真实租户）**：well-known 文件夹映射、
   按文件夹 delta、附件元数据与字节解码、PATCH 已读、move/delete、`$search` 合成与
   unsupported 映射、`POST /me/sendMail` + `Mail.Send` scope、缺 clientId 的类型化错误、
-  设备码失败路径、token/secret 不出现在结果与错误里。
+  设备码失败路径、登录后重复同步、重启后刷新、账号变更和删除时的缓存失效、Unix `0600` 密文缓存。
 - **只能由本清单人工验证**：真实设备码登录与同意、真实服务器对 `$search` 的支持程度、
-  真实附件下载、真实发信到达与 Sent 副本、真实缓存文件 `0600` 权限。
+  真实附件下载、真实发信到达与 Sent 副本。
 - 本清单**不是** CI 准入门槛；没有 Azure 应用注册/clientId 时，Graph 相关功能以
   「未配置」状态存在，不应阻塞其它协议的验收。

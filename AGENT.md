@@ -4,11 +4,10 @@ Operating instructions for any AI agent working in this repository.
 
 ## 1. Read first
 
-- `docs/requirements.md` — requirements and the measurable acceptance criteria.
-- `.mpd/plans/001-mvp.md` — architecture, data flow and the FROZEN contracts.
-- `packages/shared/src/{domain,extraction,api}.ts` — the contracts themselves.
-- Prefer this repository's own docs and tests over assumptions. When a document and
-  the code disagree, report the conflict instead of silently picking one.
+- `docs/rust/BUILD.md` contains supported toolchains and build commands.
+- `docs/rust/API_CONTRACT.md`, `docs/rust/M2_WIRE_ADDITIONS.md`, and `docs/rust/M3_API.md` define current HTTP/SSE and compatibility requirements.
+- `docs/rust/THEMES.md` and `docs/rust/EXTENSION_API.md` define the respective public formats.
+- Use the independent acceptance evidence and current task contract for scope. Report conflicts between tests and the contract.
 
 ## 2. Plan before acting
 
@@ -25,30 +24,18 @@ Operating instructions for any AI agent working in this repository.
 
 ## 4. Commands
 
-Run from the repository root.
+Run from the repository root. Rustup selects the official Rust version pinned in `rust-toolchain.toml`.
 
-- Install dependencies: `npm install`
-- Dev (UI only, browser): `npm run dev`
-- Dev (API server only): `npm run dev:server`
-- Dev (full desktop app): `npm run dev:desktop`
-- Build: `npm run build`
-- Test: `npm test`
-- Type check: `npm run typecheck`
-- Single package: `npm run typecheck -w @mailcollect/core` (same shape for `test` / `build`)
-- Integration smoke: `npm run smoke` — boots the real server on a random port with a
-  throwaway data dir and checks the HTTP contract end to end.
-- UI screenshots: `SHOT_ROUTES="/,/tasks,/timeline,/settings" node scripts/shot.mjs`
-  (Playwright headless Chromium; writes into `evidence/ui/`).
-- Format: none configured yet — match the surrounding style by hand.
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --locked
+bash scripts/rust-smoke.sh
+cargo deny check licenses advisories
+```
 
-Environment notes for this machine: `NODE_ENV=production` is set globally, so a manual
-npm install MUST pass `--include=dev` (`.npmrc` pins `include=dev` for this project).
-`$HOME` and pnpm's store lock are read-only under the sandbox — redirect `HOME`,
-`XDG_CACHE_HOME` and `npm_config_cache` into the workspace before running package
-managers, and use npm rather than pnpm for installing.
-
-`pnpm` is also wired (`pnpm-workspace.yaml` sets `verifyDepsBeforeRun: false`), but npm
-is the source of truth: `package-lock.json` is authoritative.
+See `docs/manual-verification-rust.md` for the official packaging and manual platform checks. For private Linux native evidence, use a dedicated Xvfb session and local synthetic accounts. On parallel lanes use separate Cargo caches as needed and point `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` to the same lane-owned directory. Keep official M2 inputs and old `.data/` untouched during M3 upgrade tests.
 
 ## 5. Verification
 
@@ -79,13 +66,11 @@ Classic git-flow branch model:
 
 ## 7. Architecture invariants
 
-- `shared ← core ← server ← desktop`, and `ui → shared(types only)`. No reverse edges.
-- The UI talks to the service over HTTP/SSE only. There is no second transport.
-- No native modules: SQLite goes through Node's built-in `node:sqlite`, so the same
-  code runs in Electron and in a plain `node` server.
-- Secrets are AES-256-GCM encrypted at rest (`packages/core/src/store/crypto.ts`) and
-  must never appear in logs, API responses or error messages.
-- Every write appends to `change_log`; that table is the reserved cloud-sync seam.
+- `mc-app` is the iced desktop client. It uses authenticated HTTP/SSE on loopback to talk to `mc-server`.
+- `mc-server` owns the mail adapters, rules, task extraction, storage and extension runtime. Shared DTOs live in `mc-shared`.
+- Rust SQLite uses the embedded migrations in `mc-store`. Preserve published migrations and append new migrations in order.
+- Credentials are encrypted at rest. Secrets must never appear in logs, API responses or error messages.
+- Writes to business entities append to `change_log` inside the same transaction. SSE announces committed changes.
 
 ## 8. Security
 

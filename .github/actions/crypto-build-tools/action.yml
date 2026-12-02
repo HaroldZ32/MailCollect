@@ -1,0 +1,42 @@
+name: Native OpenPGP build tools
+description: Prepare the pinned OpenSSL source build and libclang bindings.
+runs:
+  using: composite
+  steps:
+    - name: Install Linux native crypto build tools
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get install -y perl clang libclang-dev
+        perl -v
+        clang --version
+    - name: Locate Xcode libclang and Perl
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        clang=$(xcrun --find clang)
+        toolchain=$(dirname "$(dirname "$clang")")
+        test -f "$toolchain/lib/libclang.dylib"
+        printf 'LIBCLANG_PATH=%s\n' "$toolchain/lib" >> "$GITHUB_ENV"
+        perl -v
+        "$clang" --version
+    - name: Initialize native MSVC tools
+      if: runner.os == 'Windows'
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+    - name: Locate Windows native crypto build tools
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        if (-not (Get-Command nasm.exe -ErrorAction SilentlyContinue)) { choco install nasm --yes --no-progress }
+        if (-not (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) { choco install strawberryperl --yes --no-progress }
+        $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+        if (-not (Test-Path (Join-Path $llvm 'libclang.dll'))) { choco install llvm --yes --no-progress }
+        $perl = 'C:\Strawberry\perl\bin'
+        $nasm = Join-Path $env:ProgramFiles 'NASM'
+        $env:PATH = "$perl;$nasm;$llvm;$env:PATH"
+        foreach ($tool in @('cl.exe', 'nmake.exe', 'nasm.exe', 'perl.exe', 'clang.exe')) {
+          if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "Missing native build tool $tool" }
+        }
+        if (-not (Test-Path (Join-Path $llvm 'libclang.dll'))) { throw 'Missing LLVM libclang.dll' }
+        Add-Content -Path $env:GITHUB_ENV -Value "LIBCLANG_PATH=$llvm"
+        Add-Content -Path $env:GITHUB_PATH -Value @($perl, $nasm, $llvm)

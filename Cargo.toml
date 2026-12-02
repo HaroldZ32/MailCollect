@@ -1,0 +1,84 @@
+[workspace]
+exclude = ["vendor/async-imap", "vendor/openpgp/sequoia-openpgp-2.5.1", "vendor/openpgp/buffered-reader-1.4.1"]
+resolver = "3"
+members = [
+  "crates/mc-app",
+  "crates/mc-ext",
+  "crates/mc-llm",
+  "crates/mc-mail",
+  "crates/mc-pipeline",
+  "crates/mc-print",
+  "crates/mc-rules",
+  "crates/mc-server",
+  "crates/mc-shared",
+  "crates/mc-store",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.99"
+license-file = "LICENSE"
+
+# Versions are frozen here for M1-M3. Later milestones add crates/features, they
+# do not bump these without an explicit decision recorded in .mpd/plans.
+[workspace.dependencies]
+# Internal crates.
+mc-app = { path = "crates/mc-app" }
+mc-ext = { path = "crates/mc-ext" }
+mc-llm = { path = "crates/mc-llm" }
+mc-mail = { path = "crates/mc-mail" }
+mc-pipeline = { path = "crates/mc-pipeline" }
+mc-print = { path = "crates/mc-print" }
+mc-rules = { path = "crates/mc-rules" }
+mc-server = { path = "crates/mc-server" }
+mc-shared = { path = "crates/mc-shared" }
+mc-store = { path = "crates/mc-store" }
+
+# Async runtime and HTTP.
+tokio = { version = "1.54", features = ["full"] }
+axum = { version = "0.8.9", features = ["tokio", "json", "query", "form"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "http2"] }
+rustls = "0.23.46"
+
+# Persistence.
+rusqlite = { version = "0.41.0", features = ["bundled"] }
+rusqlite_migration = "2.7.0"
+
+# Mail protocols and message formats.
+mail-parser = "1.0.1"
+mail-builder = "2.0.1"
+async-imap = { version = "0.12.0", path = "vendor/async-imap", default-features = false, features = ["runtime-tokio"] }
+quick-xml = "0.42.0"
+
+# Security and encoding.
+ammonia = "4.2.5"
+aes-gcm = "0.11.1"
+sha2 = "0.11.1"
+base64 = "0.23.1"
+
+# Serialization and shared data types.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+jiff = { version = "=1.1.0", features = ["serde", "tzdb-bundle-always"] }
+thiserror = "2.0.21"
+tracing = "0.1.44"
+futures = "0.3.34"
+uuid = { version = "1.29.2", features = ["v4", "serde"] }
+
+# Desktop shell.
+iced = { version = "0.14.0", default-features = false, features = ["canvas", "tiny-skia", "tokio", "x11", "wayland"] }
+notify-rust = "4.19.0"
+
+[patch.crates-io]
+sequoia-openpgp = { path = "vendor/openpgp/sequoia-openpgp-2.5.1" }
+buffered-reader = { path = "vendor/openpgp/buffered-reader-1.4.1" }
+cosmic-text = { path = "vendor/font-migration/cosmic-text-0.15.0" }
+iced_winit = { path = "vendor/font-migration/iced_winit-0.14.1" }
+
+# Software frame presentation runs on the UI thread and must not stall input.
+[profile.dev.package.iced_tiny_skia]
+opt-level = 2
+
+[profile.dev.package.tiny-skia]
+opt-level = 2

@@ -481,7 +481,7 @@ impl McApp {
         sidebar = sidebar.push(
             row![
                 status,
-                text("mc-app 0.1.0")
+                text(concat!("mc-app ", env!("CARGO_PKG_VERSION")))
                     .size(theme::text_size(11.0))
                     .color(theme::tokens().text_faint)
             ]

@@ -41,7 +41,7 @@ cargo build --workspace --locked
 
 X11 或 Wayland 会话是打开窗口的运行条件。CI 可以在没有桌面会话的 runner 上编译。
 
-MailCollect Rust 工作区各 crate 的 `license-file` 统一指向仓库根的 GPL-3.0 许可证原文。分发桌面二进制时，内嵌字体仍随附它自己的许可和归属说明。[项目许可证](../../LICENSE) · [项目许可说明](../../README.md#许可证) · [字体许可与来源](../../crates/mc-app/assets/fonts/NOTICE.md)
+MailCollect Rust 工作区各 crate 的 `license-file` 统一指向仓库根的 GPL-3.0 许可证原文。分发桌面二进制时，内嵌字体仍随附它自己的许可和归属说明。[项目许可证](../../LICENSE) · [项目许可说明](../../README-CN.md#许可证) · [字体许可与来源](../../crates/mc-app/assets/fonts/NOTICE.md)
 
 ## 安装产物与辅助工具
 

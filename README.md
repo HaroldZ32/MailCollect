@@ -1,44 +1,55 @@
 # MailCollect
 
-MailCollect 是 Windows、macOS 和 Linux 上的本地邮件工作台。它连接 IMAP、POP3、SMTP、Microsoft Graph 和 Exchange EWS，区分点名待办与群发广播，并以时间线和甘特图安排任务。
+English · [简体中文](README-CN.md)
 
-当前桌面端使用 Rust 和 iced。桌面通过经过认证的本机 HTTP/SSE 连接后台，业务状态保存在本地 SQLite。会话、目录、全局搜索和撰写均从原生窗口进入。M3 增加 OpenPGP / S/MIME、日历、主题、受限 WASM 扩展、远端搜索、打印 PDF 和档案导入导出。[M3 API](docs/rust/M3_API.md)
+MailCollect is a local, single-user desktop email workspace for Windows, macOS and Linux. Read and send mail, identify requests addressed to you, and schedule confirmed tasks on a timeline and Gantt chart. The desktop is built with Rust and iced, and the current interface uses Simplified Chinese labels.
 
-## 构建和安装
+## Install
 
-安装 Rustup 和本机编译依赖，在仓库根执行锁定构建。
+Download the installer for your machine and `SHA256SUMS` from the same v0.3.0 release. [GitHub Releases](https://github.com/HaroldZ32/MailCollect/releases)
 
-```bash
-cargo build --workspace --locked
+| Platform | Asset | Install |
+| --- | --- | --- |
+| Linux x86-64, Debian package | `mailcollect_0.3.0_amd64.deb` | Run `sudo apt install ./mailcollect_0.3.0_amd64.deb` in the download directory, then open MailCollect from the application menu. |
+| Windows x64 | `mailcollect_0.3.0_x64-setup.exe` | Run the NSIS installer and open the MailCollect shortcut. The installer installs for the current user. |
+| macOS Apple Silicon | `MailCollect_0.3.0_aarch64.dmg` | Open the disk image, drag MailCollect to Applications and open it there. |
+
+Verify the download before opening it. Use the following command in the download directory and compare the digest with the entry for your exact filename in `SHA256SUMS`.
+
+```sh
+# Linux
+sha256sum mailcollect_0.3.0_amd64.deb
+# macOS
+shasum -a 256 MailCollect_0.3.0_aarch64.dmg
 ```
 
-`target/debug/mc-app` 是原生桌面，`target/debug/mc-server` 是后台。发行安装包还包含 `mailcollect` 启动器。它为自己的后台选择回环端口并在窗口关闭后回收子进程。构建、安装器和各平台的人工验证步骤见下列文档。[Rust 构建指南](docs/rust/BUILD.md) · [安装和人工验收](docs/manual-verification-rust.md)
+```powershell
+# Windows
+Get-FileHash -Algorithm SHA256 .\mailcollect_0.3.0_x64-setup.exe
+```
 
-## 邮件和档案
+The release workflow produces unsigned installers. The macOS build is also unnotarized. If your device requires approved installers, use its normal administrator process. The same release provides `mailcollect-source.tar.gz` for the tagged source and includes its digest in `SHA256SUMS`. [Build and packaging](docs/rust/BUILD.md) · [Platform checks](docs/manual-verification-rust.md)
 
-首次启动后，在「个人档案」设置本人邮箱与时区，再添加邮箱账号。应用只对配置允许的账号访问外部服务。设置中的「导入与备份」支持 mbox、vCard、ICS 和 profile ZIP。profile ZIP 恢复需要明确确认，包含个人档案、公开偏好、联系人、日历、规则和主题。邮箱与模型凭据及邮件原件不进入 profile ZIP。[归档契约](docs/rust/M3_API.md#5-高级导入导出备份ac-m3-09)
+## First run
 
-## 为什么不直接用现成的开源项目
+1. Open the installed MailCollect launcher. In **个人档案** (Profile), enter your display name, email addresses, name variants and IANA time zone. The task extractor uses these details to identify requests addressed to you and resolve relative dates.
+2. In **邮箱账号** (Mail accounts), add an account with your provider's connection settings. Use IMAP or POP3 for incoming mail, with SMTP configured separately for sending. Use Microsoft Graph device-code sign-in for Outlook.com and Exchange Online, or EWS for supported on-premises Exchange servers.
+3. Open **收件箱** (Inbox) once the account has synced. To extract tasks, configure **LLM 供应商** (LLM provider), then review the extracted items in **待办** (Tasks) and schedule dated tasks in **时间线** (Timeline). [User guide](docs/USER_GUIDE.md)
 
-2026-11 在 GitHub 上逐字核对了 6 个候选（star ≥ 100）：
+## Features
 
-| 项目 | ★ | 许可证 | 结论 |
-|---|---|---|---|
-| elie222/inbox-zero | 12,906 | AGPL-3.0 + 附加条款（禁止商业化；5 人以上组织需企业授权） | 不可商用，且无甘特图/按人抽取 |
-| cloudflare/agentic-inbox | 8,592 | Apache-2.0 | 连不上现有邮箱，锁定 Workers，1 名贡献者 |
-| dbish/DispatchMail | 188 | Apache-2.0 | Alpha，已停更 13 个月 |
-| herald-mail-app | 148 | FSL-1.1 | 终端 TUI，2 年内禁竞争性商用 |
-| NeatMail | 146 | Elastic License 2.0 | 禁托管服务，单模型，无甘特图 |
-| aomail-app | 67 | AGPL + 禁转售 | 停更 19 个月 |
+- Multiple accounts, folders and threads, drafts and an outbox, contacts, and local search. Remote search is available for IMAP and Graph, with a labeled fallback to local results.
+- Mail classification rules, broadcast reminders, task review and Gantt scheduling. The separate local calendar handles events, calendar tasks, ICS and mail invitations.
+- OpenPGP and S/MIME, PDF preview and export, themes, and capability-controlled WebAssembly extensions. Import or export EML, mbox, vCard and ICS, or back up profile data to a ZIP. [User guide](docs/USER_GUIDE.md) · [Architecture](docs/ARCHITECTURE.md)
 
-没有任何一个同时满足「商用无风险 + 功能完整 + 成熟」，且 6 个项目里 0 个有甘特图。
+## Permissions and privacy
 
-## 历史实现
+The installed launcher starts an authenticated loopback service and the desktop. Mail and attachments are stored locally. Account and model credentials and imported private keys are encrypted at rest, while the OS account controls access to the data directory. Remote images are blocked by default. Mail providers receive the traffic required for configured account operations. If you configure model-based extraction, eligible messages can send cleaned text, addressing fields and profile details to the model endpoint you choose. Extensions start disabled and require explicit grants. [Privacy and recovery](docs/USER_GUIDE.md#privacy-and-recovery) · [Extension permissions](docs/rust/EXTENSION_API.md)
 
-`apps/` 和 `packages/` 保留 v1.1 Electron/TypeScript 实现，供对照历史接口。Rust 桌面和安装器的测试、数据目录及迁移步骤适用上方文档。旧 `.data/` 不纳入 Rust 数据库迁移。
+## Source and contributions
 
-## 许可证
+Build from the tagged source archive or a repository checkout with the pinned Rust toolchain. Use `cargo build --workspace --locked` from the project root. The build guide lists platform prerequisites and test commands. Follow the repository instructions when contributing and include the checks you ran. The Git history also preserves the earlier Electron/TypeScript implementation for reference. [Source repository](https://github.com/HaroldZ32/MailCollect) · [Build and checks](docs/rust/BUILD.md#运行检查) · [Contributor instructions](AGENT.md) · [Issues](https://github.com/HaroldZ32/MailCollect/issues)
 
-本仓库采用 **GPL-3.0**（见 `LICENSE`，与 GitHub 仓库创建时选择的许可证一致）。
+## License
 
-分发二进制时提供对应源码及各依赖的适用许可。安装包同时携带内嵌 Noto Sans CJK 字体的 OFL 和归属说明。[字体许可和来源](crates/mc-app/assets/fonts/NOTICE.md)
+MailCollect is licensed under GPL-3.0. Binary distributions carry the applicable license notices, including the OFL for the embedded Noto Sans CJK font. [GPL-3.0](LICENSE) · [Font notice](crates/mc-app/assets/fonts/NOTICE.md) · [Third-party notices](packaging/licenses/THIRD-PARTY.md)
